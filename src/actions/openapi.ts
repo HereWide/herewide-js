@@ -391,7 +391,7 @@ export function fromOpenAPI<U = unknown>(spec: unknown, o: OpenApiImportOptions<
         const x = await reader?.read();
         if (!x || x.done) break;
         size += x.value.byteLength;
-        if (size > MOST_ANSWER) { await reader!.cancel().catch(() => undefined); throw new Error(`${where}: the answer is larger than 1 MB.`); }
+        if (size > MOST_ANSWER) { void reader!.cancel().catch(() => undefined); throw new Error(`${where}: the answer is larger than 1 MB.`); }
         chunks.push(x.value);
       }
       return Buffer.concat(chunks).toString('utf8');

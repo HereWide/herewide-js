@@ -1,0 +1,11 @@
+{
+  "name": "actions-fair-5-herewide",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "dependencies": {
+    "@hono/node-server": "2.1.13",
+    "herewide": "file:../tgz/herewide-0.2.0.tgz",
+    "hono": "5.0.3"
+  }
+}

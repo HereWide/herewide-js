@@ -69,7 +69,7 @@ In Next.js that last line is the whole of `app/api/actions/[[...path]]/route.ts`
 | `access` | no | Who may call it over REST, MCP and WebMCP. See [Access](#access). |
 | `terms` | for a purchase | What it would cost, worked out by your server. Runs before anything else of yours and must change nothing. |
 | `run` | yes | Does the work. Returns `{ reference, result, sale }`, all optional. |
-| `find` | no | Looks a request up in your own records by its `idempotencyKey`. Settles a request that was cut off by a crash or a lost connection. |
+| `find` | no | Looks a request up in your own records by its `idempotencyKey`. Settles a request that was cut off by a crash or a lost connection: found, it is done; not found ten minutes after it began, the agent hears that nothing was done and may send it again. Until then the answer is "unknown", and nothing is repeated. |
 | `untrusted` | no | `true` when the result holds text other people wrote, such as reviews: browser agents are told not to take it for instructions. |
 | `rule` | no | Which of the business's rules applies when its name is not the action's: `browse`, `basket`, `buy`, `book`, `cancel`, `read_order`. |
 | `offer` | no | `{ rest, mcp, webmcp }`: which ways it is offered. Default: all. |
@@ -169,7 +169,9 @@ Put what the owner should read when asked in `terms.summary`, such as `"Loch cab
 
 ## Idempotency: each request carried out once
 
-Anything that changes something is carried out once per request id, also across restarts and several servers when they share a store (or use HereWide). A request with a new id is a new order, even for the same thing.
+Anything that changes something is carried out once per request id, also across restarts and several servers when they share a store (or use HereWide).
+
+What this does not do: a request with a new id is a new order, even for the same thing. A request is forgotten after `rememberDays`. When your own booking system or payment provider times out, only `find`, or passing `idempotencyKey` on to it, can tell what happened there.
 
 - An agent sends its own id for each request: the `Idempotency-Key` header or `request_id` in the JSON body. The same id when it tries again; a new one for a new order.
 - With nobody signed in, the id is required and must be at least 16 characters (a UUID, for example), because two customers of one assistant may want the same thing.
@@ -185,7 +187,7 @@ Where requests are kept so that each is carried out once. What is kept: a hash o
 |---|---|
 | `memoryStore()` | Default. This process only: development, or one server that may forget on restart. |
 | `sqliteStore(db)` | One machine, survives restarts (`node:sqlite` or better-sqlite3). Makes its own table. |
-| `sqlStore(query)` | Every server that uses your PostgreSQL. Create the table once with `sqlStoreSchema()`. |
+| `sqlStore(query)` | Every server that uses your PostgreSQL. Create the table once with `sqlStoreSchema()`: it switches row-level security on, so a database that also serves tables to browsers (Supabase's Data API) never shows these records. Better, a schema browsers are not served: `sqlStoreSchema('internal.herewide_actions')` and `sqlStore(query, { table: 'internal.herewide_actions' })`. |
 | `redisStore(command)` | Every server that uses your Redis (7 or later). |
 
 ```js
@@ -208,8 +210,129 @@ actions.http('/api/actions', { agents: verifySignatures({ hosts: ['cabins.exampl
 - `hosts`: the names your site is reached by. A signature made for another host proves nothing.
 - `trust`: the operators you accept. Their public keys are fetched only from them, never from an address a request brings.
 - A signature that does not hold is refused (`bad_signature`, 401), never treated as unsigned.
+- While you develop, a loopback name listed without a port (`localhost`) also counts on the port a request came in on (`localhost:3000`). A public name never does: list `cabins.example:8443` itself if you serve there.
+
+Building an agent, or testing your own site as a verified one: `await signAgentRequest(request, { operator: 'agent.example', key })` signs a request exactly the way `verifySignatures` checks it, covering the method, the path and the body too (publish the public key at `https://agent.example/.well-known/http-message-signatures-directory`, or give it to the site as `trust: [{ name, keys }]`).
 
 What it proves: the request was signed recently, for your site, by someone holding a key the named operator publishes. What it does not prove: which person is behind it, or that the order is what that person wants. Any other proof of your own fits the same place: `agents: async (request) => ({ name }) | null`.
+
+## Let an AI agent act for a customer
+
+An agent should never act with your customer's own session. With a grant, a signed-in customer allows one agent to do named actions for them, within limits, until a date, and can withdraw it at once. Your sign-in stays as it is. Status: implemented and locally tested; not tested with any real agent or authorisation server.
+
+Your consent page (after your own sign-in, on your own page) issues it:
+
+```js
+import { createActions } from 'herewide/actions';
+// once: node -e "import('herewide/actions').then((m) => console.log(m.grantKey().privateKey))"  → GRANT_KEY, with your other secrets
+export const actions = createActions({ standalone: true, store, user: mySignIn,
+  grants: { audience: 'https://cabins.example/api/actions', signingKey: process.env.GRANT_KEY, user: (sub) => db.users.find(sub) } });
+
+// POST /consent, when the customer presses "Allow"
+const { token, id, expiresAt } = await actions.grants.issue({
+  user: customer, agent: 'chatgpt.com', actions: ['book_cabin', 'my_bookings'],
+  limits: { currency: 'GBP', maxAmountMinor: 20000, maxTotalMinor: 50000, maxCalls: 10 }, expiresIn: 7 * 86400 });
+// give token to the agent (your OAuth flow, or the agent's own). Later: actions.grants.revoke(id)
+```
+
+The agent sends it as `Authorization: Bearer <token>` (REST, MCP, WebMCP, UCP). Your action runs as for that customer signed in: `context.user` is your user (from `grants.user`), and `context.grant` is `{ id, agent, verified, scope: { actions, limits }, issuer, expiresAt }`.
+
+Already run an OAuth or OpenID server? Let it mint the same token, and give `trust: [{ issuer: 'https://login.cabins.example', jwksUri: 'https://login.cabins.example/jwks.json' }]` instead of (or as well as) `signingKey`.
+
+Checked on every call, on your server, before your code:
+
+| Check | Refused as |
+|---|---|
+| Signature with a key of an issuer you trust (EdDSA, ES256; RS256 of 2048 bits or more from your JWKS); `typ` is `at+jwt` | `grant_invalid` (401) |
+| `aud` is your `audience`; `locations`, if given, name it too: a grant for another business never works here | `grant_invalid` |
+| `exp` and `nbf`, with 60 seconds for clocks; no longer than `most.lifetimeSeconds` (30 days unless you say) | `grant_expired`, `grant_not_yet_valid` |
+| Not revoked: kept in your store by grant id, so it holds for every server from the next call. Store cannot answer: nothing is done | `grant_revoked`, or 503 |
+| The action is in the grant | `grant_scope` (403) |
+| The agent is the one the customer chose: proven with a signature (`agents`) when the grant says so, else at least the same name | `grant_agent` |
+| A grant to an agent that only says its name cannot buy. The only way round it is `unsafeAllowUnverifiedAgentPurchases: true`, off by default, for demonstrations only, and reported through `onError` when on | `grant_unverified_purchase` |
+| A token that reuses the id of a grant already known here: the same person, agent and proof, no other action, no later end; its limits never above the stored grant's | `grant_invalid`, or the stored limits |
+| Amount per call, currency, total and number of calls; counted atomically in your store, given back when nothing was done | `grant_limit` |
+
+A grant never skips your `limits`, `policy` or HereWide's approvals: a purchase above your threshold still waits for a person. One grant's counts never touch another's; a grant for one customer acts only for that customer (`sub` is signed).
+
+You stay in control: `actions.grants.list({ user })` (with what each has used), `revoke(id)`, `revoke(id, { user })` for your customer's own account page (only a grant of that person is revoked; anybody else's answers `false` and is left as it is), `revokeAll({ user })` (account at risk, sign out everywhere), `most: { currency, maxAmountMinor, maxTotalMinor, maxCalls, lifetimeSeconds }` caps every grant, `enabled: false` or `actions.grants.disable()` (for every server, at once) turns delegation off. `onEvent` gets `grant: { id, user, agent, verified }` where `user` is a hash of the customer's id, never the id.
+
+Standards, field by field: the token is a JWT (RFC 7519) in the OAuth access token profile (RFC 9068: `iss`, `aud`, `sub` your user's id, `exp`, `nbf`, `iat`, `jti` the grant id, `client_id` the agent); what it allows is one RFC 9396 `authorization_details` element of type `herewide_actions` with `actions`, `locations` and the type's own `limits` (`currency`, `max_amount_minor`, `max_total_minor`, `max_calls`) and `agent_proof` (`signature`, `none`, or `client` for a grant obtained through the authorisation server by an OAuth client that holds it, which is as weak as `none` for buying; missing means `none`); the agent is the RFC 8693 `act` claim (`act.sub`); errors are RFC 6750 (`WWW-Authenticate: Bearer error="invalid_token"` or `"insufficient_scope"`). Revoking stops what the agent can do next; it does not undo what was already done.
+
+### What is kept, and where
+
+Everything a grant needs is in your `store`, the same one that keeps request ids: per grant, whether it is revoked, what it has used (calls and amount), and what it was given (a hash of the person, the agent, whether it proves who it is, the actions, the limits, the end); the list of grants; the off switch. With `sqlStore` (PostgreSQL), `sqliteStore` or `redisStore` all of it survives a restart and is shared by every server. Spending is counted with one conditional update (compare-and-swap) per call, so 20 purchases at once on two servers against a limit for 5 give exactly 5: tested on real PostgreSQL. A retried request (the same request id) is answered from the store and never counted again. `memoryStore` forgets all of it on a restart: development only.
+
+### Discovery for OAuth and MCP clients (RFC 9728)
+
+```js
+import { protectedResourceMetadata } from 'herewide/actions';
+const meta = protectedResourceMetadata({ resource: 'https://cabins.example/api/actions', authorizationServers: ['https://login.cabins.example'] });
+// serve meta.GET at meta.path (/.well-known/oauth-protected-resource/api/actions), on the same host
+export const { GET, POST } = actions.http('/api/actions', { resourceMetadata: meta.url });
+```
+
+It names your authorisation servers and says grants are bearer tokens with `authorization_details` of type `herewide_actions`. It does not make an authorisation server: for that, see the next section, or keep your own OAuth server with `trust`. Not yet tested with a real AI host.
+
+### Let AI assistants connect with OAuth
+
+AI hosts such as Claude's connectors and ChatGPT's apps do not take a copied token: they sign the customer in with OAuth when your server answers 401. One option gives your actions a small authorisation server of their own, with your own sign-in:
+
+```js
+export const actions = createActions({ standalone: true, store, user: mySignIn,
+  grants: { audience: 'https://cabins.example/api/actions', signingKey: process.env.GRANT_KEY, user: (sub) => db.users.find(sub) } });
+export const { GET, POST } = actions.http('/api/actions', { authorizationServer: { signIn: '/login?next={return}' } });
+```
+
+**What you route.** Everything under `/api/actions` is served already (`/oauth/authorize`, `/oauth/token`, `/oauth/register`, `/oauth/revoke`). The standards put three discovery documents at the root of your origin, so route these GET addresses to the same handler too:
+
+- `/.well-known/oauth-protected-resource/api/actions` (RFC 9728) and `/.well-known/oauth-protected-resource/api/actions/mcp` (where an MCP client looks when it was not told);
+- `/.well-known/oauth-authorization-server/api/actions` (RFC 8414).
+
+Next.js: `app/.well-known/[...path]/route.ts` with `export { GET } from '../../api/actions/[[...path]]/route';` (it answers only those three paths, 404 for the rest). Express and `node:http`: `app.use(listener)` already answers them. Your sign-in must send the customer back to the `{return}` address, which is always a path on your own site.
+
+**What the customer sees.** The assistant sends them to your sign-in (never a password field of HereWide's or of the assistant's), then to a consent page on your site: which assistant (an assistant that registered itself is shown as "says it is …", never as checked; one with a Client ID Metadata Document is shown by the host its document came from), where they go back to, what it may see, change and buy, the most for one order and in total, and for how long. Buying is never ticked for them, needs limits and a tick that they allow spending, and is offered only to an assistant that proves who it is on every request (`provenClients: ['chatgpt.com']` with `agents: verifySignatures(...)`); anybody who copies a plain bearer token could spend with it. Their choice becomes a grant like any other: listed, limited, and revocable by them or you.
+
+**What the host gets.** OAuth 2.1 authorisation code with PKCE (S256 only), exact `redirect_uri` (an error before the customer has seen the consent page is shown on your site, never sent to a return address, which anybody can register), `state`, RFC 8707 `resource` (these actions only) and RFC 9207 `iss`; clients by Client ID Metadata Document (read over https only, 8 KB, 3 seconds, no redirect, never from a private or local address) or RFC 7591 registration (public clients, https or loopback return addresses; nothing is kept for one: the client ID carries what the assistant said about itself, with a tag only you can make, so nobody can fill anything up, and an ID lasts as long as your `signingKey`). New documents are read at most 120 times a minute, 20 for one network address (`clientAddress`, or what your proxy says), with room of its own for an assistant one of your customers allowed; an access token that is the grant (15 minutes by default, `accessTokenSeconds`) and a refresh token that changes on every use. A code is single-use and lasts 60 seconds; a code or refresh token used twice withdraws the grant. RFC 7009 revocation, and `grants.revoke` and `revokeAll` stop refresh too. Scopes: `actions:read`, `actions:write`, `actions:buy` and `action:<name>`; a scope shows choices on the consent page and never grants more than the customer ticked; a refresh can narrow, never widen. Without `mcpNeedsGrant: false`, an MCP request with no grant and nobody signed in is answered 401 so that the host starts the sign-in.
+
+Kept in your `store`, so it survives restarts and is shared by servers: consent requests (10 minutes), codes and refresh tokens as hashes only, and the customer's id sealed (AES-256-GCM, a key derived from `signingKey`). The consent page sends no-store, `X-Frame-Options: DENY` and `frame-ancestors 'none'`, and its form needs both its own token and a SameSite=Strict cookie. Status: implemented; locally tested (a simulated host and browser, every attack above); tested with the official MCP TypeScript SDK's OAuth client and with the official MCP conformance package's authorisation server scenarios. Not yet tested with Claude or ChatGPT: they need your site on a public https address.
+
+### Acting as `context.user` when your data layer trusts only the user's own session
+
+Some data layers decide what a request may see from the signed-in person's own session token, for example Supabase's row-level security (`auth.uid()`). An agent with a grant has no such session: your action gets `context.user`, and nothing else. Two safe ways, both on your server only:
+
+- **Never** run the customer's query with your service key: it skips row-level security, so one missing filter shows another customer's data. **Never** pass the agent's grant token to your database, and never give the agent anything you mint.
+- **A token for that person, for that one call.** Sign a short-lived token your data layer accepts for `context.user`, with the signing secret only your server holds (for Supabase, the project's JWT secret, where your project signs with one; if it signs with keys you cannot use, take the second way). Use it for this call, then drop it: not cached, not logged, not returned.
+
+```js
+import { SignJWT } from 'jose';
+import { createClient } from '@supabase/supabase-js';
+
+async function asUser(user) {   // user: context.user, from grants.user or your own sign-in
+  const token = await new SignJWT({ role: 'authenticated' }).setProtectedHeader({ alg: 'HS256' })
+    .setSubject(user.id).setAudience('authenticated').setIssuedAt().setExpirationTime('60s')
+    .sign(new TextEncoder().encode(process.env.SUPABASE_JWT_SECRET));
+  return createClient(process.env.SUPABASE_URL, process.env.SUPABASE_ANON_KEY, {
+    global: { headers: { Authorization: `Bearer ${token}` } }, auth: { persistSession: false, autoRefreshToken: false } });
+}
+
+actions.define({ name: 'my_orders', description: 'Lists my orders.', risk: 'read', access: 'signed-in', input: {},
+  run: async (_input, context) => {
+    const { data, error } = await (await asUser(context.user)).from('orders').select('id, status');   // row-level security applies as for that person
+    if (error) throw error;
+    return { result: data };
+  } });
+```
+
+- **Your own API, as that person.** If your site already has an API that checks the signed-in person, import it with `fromOpenAPI` and give `headers` as a function: it gets the call's `context` (`null` for `request()`), so it can add a short-lived credential for `context.user` made by your own sign-in. Send nothing when there is no user, so your API refuses.
+
+```js
+const shop = fromOpenAPI(spec, {
+  baseUrl: 'http://127.0.0.1:3000',
+  headers: async (context) => (context?.user ? { authorization: `Bearer ${await shortLivedTokenFor(context.user)}` } : {}),
+  operations: { listMyOrders: { access: 'signed-in' } },
+});
+```
 
 ## An API you already have
 
@@ -222,8 +345,7 @@ const inn = fromOpenAPI(spec, {
   baseUrl: 'http://127.0.0.1:4000',                                     // your API as your server reaches it; the description's servers are never used
   headers: () => ({ authorization: `Bearer ${process.env.INN_API_KEY}` }), // your own credential, sent to baseUrl only
   operations: {
-    // This API needs the inn's key even for prices. Letting others use that key is your decision, said with exposeProtected.
-    getRoomPrice: { access: 'public', exposeProtected: true },
+    getRoomPrice: { access: 'public', exposeProtected: true },              // agents may use your key for prices: your decision (below)
     createBooking: { access: 'verified-agent', risk: 'purchase', exposeProtected: true, terms: async (input) => ({ amountMinor: await priceOf(input), currency: 'GBP' }) },
     exportGuests: {},                                                    // named without access: your own code only
   },
@@ -233,10 +355,11 @@ for (const d of inn.definitions) actions.define(d);
 
 - Only operations you name are imported, and only those with an `access` are offered, on every interface. A name not in the description stops the import.
 - Only declared parameters and body fields are sent on, checked first; anything else is refused. A caller's own headers are never forwarded.
-- What your API protects stays protected. The description's `security` is respected: an operation that needs a credential is offered only to your own signed-in people, asked for as themselves (`headers: (context) => …`, `context.user`). Your API's credential is never used for anybody else, also when the description says nothing about security, unless you say `exposeProtected: true` for that operation.
 - Anything but GET and HEAD is a change (`write`, or `purchase` if you say so), under the owner's rules, with the same `Idempotency-Key` on every try.
 - The answer is checked against the description and only its declared fields are passed on. A timeout, an outage or an answer that does not match on a change is "not certain", never "failed", so it is never done twice.
 - What cannot be checked here (`oneOf`, recursion, cookies, non-JSON bodies) stops the import with the operation's name. Give `input` of your own, or leave it out.
+- Your credential is never lent to a caller your API would not let in. The description's `security` is respected (the operation's, else the global one; `security: []` is public; `{}` makes sign-in optional). An operation that requires a credential is offered only with `access: 'signed-in'` and `headers` as a function that sends that person's own credential (`context.user`). A caller who is not a signed-in person is sent without your credential headers on any operation that requires one, accepts one, or whose description declares no security at all, and one fixed credential (`headers` as an object) offered beyond signed-in people stops the import.
+- `exposeProtected: true` on an operation is your decision that callers with its access may use your credential for it: for example a price list behind your API key, as above. Without it, the cases above stop the import or are sent without the credential. In `herewide.actions.json` it is the field of the same name; `herewide actions check` refuses the same.
 - An API in the same process: `handler: app.fetch` instead of the network. A plain function needs no adapter: `define({ run })` is one.
 
 ## UCP from your actions
@@ -273,6 +396,23 @@ What is offered, each only when you give what it needs. The profile lists only w
 - Orders are readable only by the verified agent that placed them (`agents`); anyone else is told there is no such order. "Order created" is sent at Complete to the webhook URL in the platform's own profile (only a platform you list), signed with your key (RFC 9421, ES256, Content-Digest); your public key is published in the profile. Call `ucp.orderUpdated(reference)` when an order changes. Retries (1, 5 and 30 seconds) happen in this process only: a delivery still being retried when the process stops is not sent again.
 - Not offered: discounts, carts, buyer consent, AP2 mandates, identity linking, signed responses, UCP over MCP or A2A, embedded checkout. Cancelling a booking or a support question is not a UCP capability and stays on REST, MCP and WebMCP.
 - Checked against the official UCP 2026-04-08 JSON Schemas in the tests. Not tested with any real UCP platform.
+
+## Results your server confirms
+
+Pages where people type personal details are rightly kept out of analytics, so HereWide cannot see that an enquiry, a booking or an order arrived. Your server can say so, without anything the person wrote:
+
+```js
+// On an action: each request is also an outcome, keyed by its request id (a retry is never a second one). Sent after the answer, never delaying it.
+actions.define({ name: 'send_enquiry', outcome: 'enquiry_submitted', /* … */ });
+
+// Anywhere else in your server code:
+import { reportOutcome, visitorFrom } from 'herewide/actions';
+await reportOutcome({ type: 'enquiry_submitted', idempotencyKey: enquiry.id, attribution: { visitorId: visitorFrom(request) } });
+```
+
+Types: `enquiry_submitted`, `enquiry_qualified`, `quote_accepted`, `booking_confirmed`, `order_placed` (taken, payment still due), `order_completed` (taken and paid), `payment_confirmed`, `subscription_started`, `refund_recorded`, `revenue` (the last three with an amount). An `order_placed` amount is not counted as money received until a `payment_confirmed` with the same `reference` says it was paid. State `attempted`, `confirmed` (default), `failed` or `void`. Attribution only from links your server really has (the visitor, the agent action, the campaign it landed with, the website version); anything else is shown as unknown.
+
+The visitor, on your server: add `data-visitor-cookie` to the HereWide script tag. The script then also keeps its visitor id in a cookie of your own domain, `hw_vid` (SameSite=Lax, Secure on https), which the browser sends with your own requests, also from pages you leave out of analytics. It holds the id only while the visitor's consent allows analytics and is removed when they say no or withdraw; it holds nothing else. `visitorFrom(request)` (a Fetch `Request`, a Node request, `Headers` or the `Cookie` header) returns the id, or `null` when there is none or it is not an id. HereWide still ties an outcome to the visit only while the consent it recorded allows analytics. A server on another host than the pages (an API on a subdomain) does not get the cookie: pass `herewide.visitor()` from the page instead, for example in a hidden `herewide_visitor` form field. Needs `HEREWIDE_PROJECT_KEY` and `HEREWIDE_API_KEY` (scope `analytics.write`).
 
 ## Your log
 

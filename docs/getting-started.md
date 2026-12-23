@@ -94,5 +94,6 @@ Data already collected stays in HereWide until you delete the project there; rem
 ## Next
 
 - [Command reference](cli-reference.md): every command and option.
+- [Add Actions to an app you already have](install-actions.md): `npx herewide actions init` finds your routes and proposes what AI agents may do; you review one file.
 - [Actions](actions.md): let AI agents act on your site under your rules.
 - [Security](security.md): what the command touches and sends.

@@ -3,6 +3,7 @@ import { existsSync, mkdirSync, readFileSync, rmSync, readdirSync, rmdirSync, st
 import { dirname, join, relative, resolve, sep } from 'node:path';
 import { safeRecordedPath } from './manifest';
 import { bookingAdvice, detectCommerce, describeCommerce, type Adapter, type CommerceDetection } from './commerce-detect';
+import { stillUsed, usedLines } from './still-used';
 import { COMMERCE_MARK, CONTRACT_BASE_PATH, SECRET_ENV, contractFile, nextRouteFile, storeFile, stubContractFile, type ModuleStyle } from './commerce-templates';
 import { localDependencyWarnings, removeEnvBlock } from './commerce-onboard';
 
@@ -249,6 +250,7 @@ export function removeCommerce(root: string, dryRun: boolean): CommerceResult {
   }
   const ours = new Set<string>();
   let removedContract: { path: string; style: ModuleStyle } | null = null;
+  const going = new Map<string, string | null>();
   for (const [path, hash] of Object.entries(manifest.files)) {
     // The record is a file in the repository: only a plain relative path inside the project is trusted (another drive or a link is not).
     const p = safeRecordedPath(root, path);
@@ -257,8 +259,16 @@ export function removeCommerce(root: string, dryRun: boolean): CommerceResult {
     const text = readFileSync(p, 'utf8');
     if (!text.includes(COMMERCE_MARK) || sha(text) !== hash) { byHand.push(`${path} (you edited it: delete it when you no longer need it)`); lines.push(`kept ${path} (edited since it was written)`); ours.add(path); continue; }
     if (/(^|\/)merchant-contract\.[cm]?[jt]s$/.test(path)) removedContract = { path, style: text.includes('module.exports') ? 'cjs' : 'esm' };
-    if (!dryRun) { rmSync(p); pruneEmpty(root, dirname(p)); }
     ours.add(path);
+    // The handler is replaced by a pass-through where your code still loads it (below), so it no longer needs the files beside it.
+    going.set(path, removedContract?.path === path ? stubContractFile(removedContract.style, path.endsWith('.ts')) : null);
+  }
+  const used = stillUsed(root, going);
+  for (const path of going.keys()) {
+    const uses = used.get(path);
+    if (uses) { lines.push(...usedLines(path, uses, '')); byHand.push(`${path}, once nothing uses it`); continue; }
+    const p = resolve(root, path);
+    if (!dryRun) { rmSync(p); pruneEmpty(root, dirname(p)); }
     lines.push(`${verb} ${path}`);
   }
   const envPath = resolve(root, '.env.example');

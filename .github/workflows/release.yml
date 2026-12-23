@@ -56,4 +56,6 @@ jobs:
       - run: npm run smoke
       - name: Checksum of what is published
         run: cat herewide-*.tgz.sha256 | tee -a "$GITHUB_STEP_SUMMARY"
-      - run: npm publish --provenance --access public
+      # Published under `next`: nobody gets it with a plain `npm install herewide` until a maintainer has checked it against the live service and moved
+      # `latest` by hand, with two-factor authentication: npm dist-tag add herewide@<version> latest
+      - run: npm publish --provenance --access public --tag next

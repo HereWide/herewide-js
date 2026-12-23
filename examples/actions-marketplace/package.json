@@ -1,0 +1,10 @@
+{
+  "name": "actions-marketplace-example",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "description": "A marketplace: anyone's assistant searches listings; a signed-in buyer's assistant asks a seller or requests to buy, once, at the seller's price.",
+  "scripts": { "start": "node server.mjs", "check": "node check.mjs" },
+  "engines": { "node": ">=22.12.0" },
+  "dependencies": { "herewide": "^0.2.2" }
+}

@@ -96,6 +96,14 @@ ${o.consent ? `    s.dataset.consent = '${o.consent}';
 ${o.exclude ? '  useRouter().afterEach(add);\n' : ''}});
 `;
 
+/** True when a Nuxt plugin is exactly what HereWide writes, whatever the key, the address and the options. */
+function plainNuxtPlugin(source: string): boolean {
+  const of = (re: RegExp) => re.exec(source)?.[1];
+  const projectKey = of(/s\.dataset\.project = '([^']*)'/), origin = of(/s\.src = '([^']*)\/herewide\.js'/);
+  if (!projectKey || !origin) return false;
+  return source.replace(/\r\n/g, '\n') === nuxtPlugin({ projectKey, origin, consent: of(/s\.dataset\.consent = '([^']*)'/) as 'external' | undefined, exclude: of(/s\.dataset\.exclude = '([^']*)'/) });
+}
+
 /** Remove a previous install (markers and the marked import). Pure. */
 export function stripInstall(source: string): string {
   const block = new RegExp(`[ \\t]*(?:\\{/\\*\\s*(?:herewide|actfor):start\\s*\\*/\\}|<!--\\s*(?:herewide|actfor):start\\s*-->)[\\s\\S]*?(?:\\{/\\*\\s*(?:herewide|actfor):end\\s*\\*/\\}|<!--\\s*(?:herewide|actfor):end\\s*-->)[ \\t]*\\r?\\n?`, 'g');
@@ -157,11 +165,13 @@ export function install(dir: string, o: InstallOptions | null, remove: boolean, 
     if (exists && !isOurs(current)) return { code: 1, lines: [`${target.path} exists and was not written by HereWide: nothing changed. Add the script yourself:`, '', `  ${htmlSnippet(o!)}`] };
     if (remove) {
       if (!exists) return { code: 0, lines: [`${target.path}: HereWide is not installed here (nothing to remove).`] };
+      if (!plainNuxtPlugin(current)) return { code: 1, lines: [`kept ${target.path} (you changed it). IMPORTANT: it still loads HereWide on your website. Take that part out by hand, or delete the file.`] };
       if (!dryRun) rmSync(file);
       return { code: 0, lines: [`${dryRun ? 'would remove' : 'removed'} ${target.path} (Nuxt)`] };
     }
     const content = nuxtPlugin(o!);
     if (current === content) return { code: 0, lines: [`${target.path}: already installed with this key (unchanged).`] };
+    if (exists && !plainNuxtPlugin(current)) return { code: 1, lines: [`kept ${target.path} (you changed it: left as it is). If the project key is new, put it there by hand.`] };
     if (!dryRun) { mkdirSync(dirname(file), { recursive: true }); writeFileSync(file, content); }
     return { code: 0, lines: [`${dryRun ? 'would write' : 'wrote'} ${target.path} (Nuxt client plugin)`, '', 'Next:', `  1. Add your site's domain to the project in the HereWide dashboard (Settings).`, `  2. Run your dev server and check it: herewide doctor --project-key ${o!.projectKey} --site-url <your site>`] };
   }

@@ -1,0 +1,11 @@
+{
+  "name": "actions-fair-3-fastmcp",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "dependencies": {
+    "fastmcp": "4.30.39",
+    "hono": "4.13.27",
+    "zod": "4.6.7"
+  }
+}

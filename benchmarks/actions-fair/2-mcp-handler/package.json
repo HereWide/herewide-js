@@ -1,0 +1,14 @@
+{
+  "name": "actions-fair-2-mcp-handler",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "dependencies": {
+    "@hono/node-server": "2.1.13",
+    "@hono/zod-openapi": "1.6.4",
+    "@modelcontextprotocol/server": "2.6.0",
+    "hono": "5.0.3",
+    "mcp-handler": "2.6.0",
+    "zod": "4.6.7"
+  }
+}

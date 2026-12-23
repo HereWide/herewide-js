@@ -1,0 +1,4 @@
+{
+  "compilerOptions": { "strict": true, "noEmit": true, "module": "nodenext", "target": "es2024", "lib": ["es2024", "dom", "dom.iterable"], "skipLibCheck": true, "allowImportingTsExtensions": true, "erasableSyntaxOnly": true, "types": ["node"], "typeRoots": ["./node_modules/@types"] },
+  "include": ["../[1-9]-*/*.ts", "./*.ts"]
+}

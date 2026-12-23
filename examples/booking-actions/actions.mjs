@@ -9,6 +9,8 @@ db.exec('create table if not exists bookings (id integer primary key autoincreme
 const number = (row) => `B-${1000 + Number(row.id)}`;
 
 export const actions = createActions({
+  // Whose tools these are: AI assistants are told this when they connect.
+  business: { name: 'Example Cabins', about: 'Two holiday cabins, Loch and Glen, booked by the night (an invented business)' },
   standalone: process.env.STANDALONE === '1', // said on purpose: without it, missing HereWide keys stop the server instead of switching the rules off
   store: sqliteStore(db), // which requests were carried out: with a file it survives restarts; several servers share sqlStore (PostgreSQL) or redisStore
   limits: { currency: 'GBP', maxAmountMinor: 50000 }, // for agents, whatever else is set
@@ -18,10 +20,10 @@ export const actions = createActions({
 
 actions.define({
   name: 'free_nights',
-  description: 'Lists the free nights of a cabin in one month.',
+  description: 'Lists the free nights of a cabin in one month, and its price a night.',
   risk: 'read', rule: 'browse', access: 'public',
-  input: { cabin: { type: 'string', enum: ['loch', 'glen'] }, month: { type: 'string', pattern: '^\\d{4}-\\d{2}$', description: 'Such as 2027-06' } },
-  run: ({ cabin, month }) => ({ result: { cabin, free: Array.from({ length: 28 }, (_, i) => `${month}-${String(i + 1).padStart(2, '0')}`).filter((n) => !db.prepare('select 1 from bookings where cabin = ? and night = ?').get(cabin, n)) } }),
+  input: { cabin: { type: 'string', enum: ['loch', 'glen'] }, month: { type: 'string', pattern: '^\\d{4}-\\d{2}$', description: 'Such as 2027-06', examples: ['2027-06'] } },
+  run: ({ cabin, month }) => ({ result: { cabin, price_a_night: `£${(PRICE[cabin] / 100).toFixed(2)}`, free: Array.from({ length: 28 }, (_, i) => `${month}-${String(i + 1).padStart(2, '0')}`).filter((n) => !db.prepare('select 1 from bookings where cabin = ? and night = ?').get(cabin, n)) } }),
 });
 
 export const bookCabin = actions.define({
@@ -40,6 +42,6 @@ export const bookCabin = actions.define({
     const row = db.prepare('insert into bookings (cabin, night, request) values (?, ?, ?) on conflict (cabin, night) do nothing returning id').get(cabin, night, idempotencyKey);
     if (!row) throw new NotDone('That night has been taken. Look at free_nights for another.');
     const reference = number(row);
-    return { reference, result: { cabin, night, paid: PRICE[cabin] }, sale: { kind: 'booking', lines: [{ item: cabin, slot: night, unitAmountMinor: PRICE[cabin], listAmountMinor: PRICE[cabin], available: 1 }], chargedMinor: PRICE[cabin] } };
+    return { reference, result: { cabin, night }, sale: { kind: 'booking', lines: [{ item: cabin, slot: night, unitAmountMinor: PRICE[cabin], listAmountMinor: PRICE[cabin], available: 1 }], chargedMinor: PRICE[cabin] } };
   },
 });

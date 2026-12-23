@@ -1,0 +1,12 @@
+{
+  "name": "actions-fair-1-official-sdk",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "dependencies": {
+    "@hono/node-server": "2.1.13",
+    "@modelcontextprotocol/server": "2.6.0",
+    "hono": "5.0.3",
+    "zod": "4.6.7"
+  }
+}

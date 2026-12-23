@@ -1,8 +1,8 @@
 {
   "name": "herewide",
   "mcpName": "com.herewide/herewide",
-  "version": "0.2.2",
-  "description": "Put HereWide on your website with one command: npx herewide install. See what each change does to visits, forms, errors and sales. Records every change and removes it exactly.",
+  "version": "0.2.3",
+  "description": "Make an existing website or API work with people and AI agents: one definition served over REST, MCP, WebMCP and UCP under the owner's rules (herewide/actions), plus website measurement with one command (npx herewide install). Every change recorded and removable.",
   "keywords": [
     "herewide",
     "analytics",
@@ -16,7 +16,13 @@
     "webmcp",
     "actions",
     "agentic-commerce",
-    "sandbox"
+    "sandbox",
+    "openapi",
+    "rest",
+    "model-context-protocol",
+    "ucp",
+    "ai-agents",
+    "oauth"
   ],
   "license": "Apache-2.0",
   "author": "LotLoop Ltd (trading as HereWide)",
@@ -63,7 +69,7 @@
   "devDependencies": {
     "@modelcontextprotocol/sdk": "1.32.2",
     "@types/node": "26.6.11",
-    "ajv8": "npm:ajv@8.17.1",
+    "ajv8": "npm:ajv@8.20.0",
     "esbuild": "0.28.2",
     "typescript": "6.0.3",
     "vitest": "5.1.2",

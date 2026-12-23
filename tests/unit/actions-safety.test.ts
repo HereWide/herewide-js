@@ -11,7 +11,7 @@ import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { z } from 'zod';
-import { createActions, memoryStore, NotDone, redisStore, sqliteStore, sqlStore, sqlStoreSchema, verifySignatures, type ActionEvent, type ActionsOptions, type Store } from '../../src/actions/index';
+import { createActions, memoryStore, NotDone, redisStore, sqliteStore, sqlStore, sqlStoreSchema, signAgentRequest, verifySignatures, type ActionEvent, type ActionsOptions, type Store } from '../../src/actions/index';
 import { dictionary, signatureInput, thumbprint } from '../../src/actions/identity';
 
 type Body = Record<string, unknown>;
@@ -155,6 +155,41 @@ describe('signed requests (RFC 9421, Web Bot Auth)', () => {
     expect(asked).toHaveLength(1);
   });
 
+  it('a loopback name listed without a port counts on the port a request came in on (localhost:3000 while developing); a public name never does', async () => {
+    const op = operator();
+    const local = verifySignatures({ hosts: ['localhost'], trust: [{ name: 'agent.example', keys: [op.jwk] }] });
+    const at = (host: string, signedFor = host) => new Request(`https://${host}/api/actions/x`, op.signed({ host: signedFor }));
+    expect(await local(at('localhost:3000'))).toEqual({ name: 'agent.example' });
+    const site = verifySignatures({ hosts: ['cabins.example'], trust: [{ name: 'agent.example', keys: [op.jwk] }] });
+    // Another service on another port of the same public name is not yours (security review, 22 Dec 2026): list the port to accept it.
+    await expect(site(at('cabins.example:9000'))).rejects.toThrow();
+    const listed = verifySignatures({ hosts: ['cabins.example', 'cabins.example:8443'], trust: [{ name: 'agent.example', keys: [op.jwk] }] });
+    expect(await listed(at('cabins.example:8443'))).toEqual({ name: 'agent.example' });
+    // Signed for another name: proves nothing, whatever address the request arrives at.
+    await expect(local(at('localhost:3000', 'evil.example:3000'))).rejects.toThrow();
+  });
+
+  it('signAgentRequest makes exactly what verifySignatures accepts, for that host only, and only for a trusted key', async () => {
+    const { privateKey, publicKey } = generateKeyPairSync('ed25519');
+    const jwk = publicKey.export({ format: 'jwk' }) as { kty: string; crv: string; x: string };
+    const v = verifySignatures({ hosts: ['cabins.example'], trust: [{ name: 'agent.example', keys: [jwk] }] });
+    const req = (url = 'https://cabins.example/api/actions/mcp') => new Request(url, { method: 'POST', headers: { 'content-type': 'application/json' }, body: '{}' });
+    const signed = await signAgentRequest(req(), { operator: 'agent.example', key: privateKey });
+    expect(await v(signed)).toEqual({ name: 'agent.example' });
+    expect(signed.headers.get('content-type')).toBe('application/json');
+    await expect(v(await signAgentRequest(req('http://localhost:3000/api/actions/mcp'), { operator: 'agent.example', key: privateKey }))).rejects.toThrow(); // made for another host
+    // Method, path and body are signed: a captured signature cannot be used for another request while it holds.
+    const elsewhere = new Request('https://cabins.example/api/actions/rest/book_cabin', { method: 'POST', headers: signed.headers, body: '{}' });
+    await expect(v(elsewhere)).rejects.toThrow();
+    const otherBody = new Request('https://cabins.example/api/actions/mcp', { method: 'POST', headers: signed.headers, body: '{"x":1}' });
+    await expect(v(otherBody)).rejects.toThrow();
+    expect(await signed.text()).toBe('{}');
+    const other = generateKeyPairSync('ed25519').privateKey;
+    await expect(v(await signAgentRequest(req(), { operator: 'agent.example', key: other }))).rejects.toThrow();
+    await expect(signAgentRequest(req(), { operator: 'https://agent.example', key: privateKey })).rejects.toThrow(/not a host name/);
+    await expect(signAgentRequest(req(), { operator: 'agent.example', key: generateKeyPairSync('ec', { namedCurve: 'P-256' }).privateKey })).rejects.toThrow(/Ed25519/);
+  });
+
   it('refuses everything that is not exactly a fresh signature for this request', async () => {
     const op = operator(), other = operator(); const why: string[] = [];
     const v = verifySignatures({ hosts: ['cabins.example'], trust: [{ name: 'agent.example', keys: [op.jwk] }], onReject: (w) => why.push(w) });
@@ -261,7 +296,7 @@ describe('standalone: useful without HereWide', () => {
   };
   it('sends nothing anywhere, carries a request out once, and tells your log what happened without saying what was in it', async () => {
     const s = shop();
-    for (const again of [undefined, true]) expect((await s.send('buy_lamps', { lamps: 1, note: 'for Ada Lovelace' }, { 'idempotency-key': 'k1' })).body).toEqual({ status: 'done', reference: 'O-1', ...(again ? { already_done: true } : {}) });
+    for (const again of [undefined, true]) expect((await s.send('buy_lamps', { lamps: 1, note: 'for Ada Lovelace' }, { 'idempotency-key': 'k1' })).body).toEqual({ status: 'done', reference: 'O-1', ...(again ? { already_done: true } : {}), total: { amount_minor: 4500, currency: 'GBP', text: '£45.00' } });
     expect(s.made).toEqual([expect.stringMatching(/^[\w-]{43}$/)]);
     expect(s.events).toMatchObject([{ action: 'buy_lamps', via: 'rest', agent: 'ShopBot', identity: 'declared', status: 'done', again: false, reference: 'O-1', amountMinor: 4500, currency: 'GBP' }, { again: true }]);
     expect(JSON.stringify(s.events)).not.toMatch(/Ada|note/);
@@ -313,7 +348,7 @@ describe.each(['memory', 'sqlite', 'redis (stand-in)'])('the store: %s', (kind) 
     vi.setSystemTime(1_000_000 + 61_000); expect(await s.swap('k', 'three', 'late', 60)).toBe(kind === 'sqlite'); // sqlite finds it until it is cleared or taken; nobody else had it
     if (kind === 'sqlite') await s.swap('k', 'late', null, 0);
     expect(await s.claim('k', 'four', 60)).toBeNull(); expect(await s.swap('k', 'four', null, 0)).toBe(true); expect(await s.claim('k', 'five', 60)).toBeNull();
-  });
+  }, 30_000); // The sqlite kind is a real database on disk: correct but slow on a busy machine (5.8 s in the 0.2.3 rehearsal, 22 Dec). Assertions unchanged.
 
   it('two servers and a restart make one order, also for the website’s own form, and every copy gets the same answer', async () => {
     const at = open(); const made: string[] = [];
@@ -321,7 +356,7 @@ describe.each(['memory', 'sqlite', 'redis (stand-in)'])('the store: %s', (kind) 
     const [x, y] = [server(), server()];
     const all = await Promise.all(Array.from({ length: 20 }, (_, i) => (i % 2 ? x : y).a.call('buy', { n: 1 }, { via: 'mcp', agent: 'claude', user: null, idempotencyKey: 'r100000000000000' })));
     expect(made).toHaveLength(1); expect(new Set(all.map((r) => JSON.stringify({ ...r, again: null }))).size).toBe(1); expect(all.filter((r) => r.status === 'done' && !r.again)).toHaveLength(1);
-    expect(await server().a.call('buy', { n: 1 }, { via: 'mcp', agent: 'claude', user: null, idempotencyKey: 'r100000000000000' })).toEqual({ status: 'done', reference: 'O-1', result: { paid: 100 }, again: true });
+    expect(await server().a.call('buy', { n: 1 }, { via: 'mcp', agent: 'claude', user: null, idempotencyKey: 'r100000000000000' })).toEqual({ status: 'done', reference: 'O-1', result: { paid: 100 }, again: true, total: { amountMinor: 100, currency: 'GBP', text: '£1.00' } });
     const forms = await Promise.all([x, y, x, y].map((s) => s.buy({ n: 2 }, { idempotencyKey: 'form-10000000000' }))); expect(made).toHaveLength(2); expect(forms.every((f) => f.status === 'done' && f.reference === 'O-2')).toBe(true);
     expect(await y.a.call('buy', { n: 3 }, { via: 'mcp', agent: 'claude', user: null, idempotencyKey: 'r100000000000000' })).toMatchObject({ status: 'refused', reason: 'idempotency_conflict' });
   });
@@ -335,7 +370,7 @@ describe('the same request stays the same (found by comparing with other ways of
     const send = post(a.http('/api/actions')); return { send: (b: object, h?: Record<string, string>) => send('book', b, h), n: () => booked };
   };
   it('when the price has moved since, with an id and without', async () => {
-    for (const id of [{ request_id: 'r1' }, {}]) { let price = 9500; const s = site({ price: () => price }); await s.send({ night: 'x', ...id }); price = 9900; expect((await s.send({ night: 'x', ...id })).body).toEqual({ status: 'done', reference: 'B-1', already_done: true }); expect(s.n()).toBe(1); }
+    for (const id of [{ request_id: 'r1' }, {}]) { let price = 9500; const s = site({ price: () => price }); await s.send({ night: 'x', ...id }); price = 9900; expect((await s.send({ night: 'x', ...id })).body).toEqual({ status: 'done', reference: 'B-1', already_done: true, total: { amount_minor: 9500, currency: 'GBP', text: '£95.00' } }); expect(s.n()).toBe(1); }
   });
   it('when the last one is gone, because this person has it', async () => { const s = site({ stock: () => 1 }); await s.send({ night: 'x', request_id: 'r1' }); expect((await s.send({ night: 'x', request_id: 'r1' })).body).toMatchObject({ status: 'done', reference: 'B-1' }); });
   it('when the session has changed but the person has not; and it says so when it cannot tell who it is', async () => {
@@ -395,7 +430,7 @@ describe('a request that was cut off', () => {
     const s = setup({ store: away }); expect(await s.server()()).toMatchObject({ status: 'unavailable' }); expect(s.orders.size).toBe(0);
   });
   it('a full memory refuses instead of forgetting', async () => { const m = memoryStore(2); await m.claim('a', '1', 60); await m.claim('b', '1', 60); await expect(m.claim('c', '1', 60)).rejects.toThrow(/full/); expect(await m.claim('a', '2', 60)).toBe('1'); });
-  it('a table name is a table name', () => { expect(() => sqlStore(async () => [], { table: 'x; drop table y' })).toThrow(/not a table name/); expect(sqlStoreSchema('shop.actions')).toContain('create table if not exists shop.actions'); });
+  it('a table name is a table name', () => { expect(() => sqlStore(async () => [], { table: 'x; drop table y' })).toThrow(/not a table name/); expect(sqlStoreSchema('shop.actions')).toContain('create table if not exists shop.actions'); expect(sqlStoreSchema()).toContain('alter table herewide_actions enable row level security'); });
 });
 
 describe('found by an independent security review before anything was published', () => {

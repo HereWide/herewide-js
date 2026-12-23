@@ -7,9 +7,9 @@ import { actions } from './actions.mjs';
 const TOKEN = randomUUID(); // proves that a form came from this page; a real site ties it to the visitor's session
 const { handler } = actions.http('/api/actions', { website: (r) => r.headers.get('x-form-token') === TOKEN });
 
-const page = `<!doctype html><html lang="en"><meta charset="utf-8"><meta name="viewport" content="width=device-width"><title>Two cabins (example)</title>
+const page = `<!doctype html><html lang="en"><meta charset="utf-8"><meta name="viewport" content="width=device-width"><title>Example Cabins (example)</title>
 <style>body{font:1rem/1.5 system-ui;max-width:34rem;margin:3rem auto;padding:0 1rem}label{display:block;margin:.75rem 0}input,select,button{font:inherit;padding:.4rem .6rem}output{display:block;margin-top:1rem;font-weight:600}</style>
-<h1>Two cabins</h1><p>An invented business. Nothing is charged.</p>
+<h1>Example Cabins</h1><p>An invented business. Nothing is charged.</p>
 <form><label>Cabin <select name="cabin"><option value="loch">Loch, £120</option><option value="glen">Glen, £95</option></select></label>
 <label>Night <input type="date" name="night" required value="2027-06-04"></label><label>Your name <input name="guest" required minlength="2"></label><button>Book</button><output></output></form>
 <script>let id = crypto.randomUUID(); document.querySelector('form').addEventListener('input', () => { id = crypto.randomUUID(); }); // one id for one filled-in form: pressing twice books once

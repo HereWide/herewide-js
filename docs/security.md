@@ -43,6 +43,7 @@ Details: [actions.md](actions.md).
 ## Supply chain
 
 - **No runtime dependencies.** `npm ls --omit=dev` in an installed project shows `herewide` alone.
+- **New versions wait under `next`.** A release is published with the npm tag `next` and becomes `latest` only after it has been checked against the live service.
 - **Provenance.** Releases are built and published by GitHub Actions ([release.yml](../.github/workflows/release.yml)) with npm trusted publishing: no npm token exists, and each version carries a signed statement of the commit and workflow that built it. Check it in your project:
 
   ```bash

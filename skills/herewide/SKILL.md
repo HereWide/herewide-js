@@ -1,6 +1,6 @@
 ---
 name: herewide
-description: Install, check and remove HereWide (website measurement and version comparison, forms, error monitoring, commerce for AI agents, MCP and WebMCP measurement) on any website. Use when the person asks to install or add HereWide, to check why it shows no data, or to take it out.
+description: Install, check and remove HereWide (website measurement and version comparison, forms, error monitoring, commerce for AI agents, MCP and WebMCP measurement) on any website. Also offers what the business already does (booking, buying, looking something up) to AI agents over REST, MCP and WebMCP with HereWide Actions, safely. Use when the person asks to install or add HereWide, to make their website or app work with AI agents, to check why it shows no data, or to take it out.
 ---
 
 # Install HereWide on a website
@@ -53,13 +53,16 @@ Show the person the dry run's list of changes, and run the second command only a
 
 ## When the person wants AI agents to do things on their site
 
-Booking, buying, cancelling or looking something up, offered to agents: use `herewide/actions` (herewide 0.2.0 or later) instead of writing a REST route, an MCP server and WebMCP tools apart. One definition makes all three, and the owner's rules (ask first above an amount, limits, a blocked agent) are applied before anything happens.
+Booking, buying, cancelling or looking something up, offered to agents: use HereWide Actions (`herewide/actions`, herewide 0.2.0 or later) instead of writing a REST route, an MCP server and WebMCP tools apart. One definition makes all three, and the owner's rules (ask first above an amount, limits, an agent kept out) are applied before anything happens. Let the installer find what the app already does; do not write integration code by hand first.
 
-- Put the existing function behind `run`; do not write the business logic again.
-- Work the price out in `terms`, on the server. Never take an amount from the request.
-- Pass `idempotencyKey` to the payment provider. Throw `NotDone` only when it is certain that nothing happened; let every other error through.
-- The API key (scope `activity.write`) is set by the owner in the environment. Never in a page, never in chat.
-- Say to the owner that the rules are theirs to set, under AI Commerce, AI agent rules. Until they set any, everything is allowed.
+1. Look first: `npx herewide actions init --dry-run` (add `--from openapi.json` when the app has an OpenAPI description). It lists what it found, what it would offer straight away (reads that anybody may already call) and what needs the owner's decision, with the reason. Show the person that list. When the app is not JavaScript (Python, PHP, Ruby, .NET, Java, Go), start it and use the address of its OpenAPI description: `npx herewide actions init --from http://localhost:8000/openapi.json`, then `npx herewide actions serve` instead of writing a route.
+2. Finding an operation is not permission to offer it. An operation the app protects (its OpenAPI `security`, sign-in middleware, a route that reads who is signed in) is offered to nobody until the owner decides. Never give one an access, and never set `exposeProtected`, without the owner saying so for that operation: it lets callers use what the app protects. Offer reads about one person to `signed-in` only, with `headers` as a function that sends that person's own credential, never one key for everybody.
+3. Then `npx herewide actions init` (it writes `herewide.actions.json`, one actions file and one route, and records them so `npx herewide actions remove` takes out exactly these), the owner's decisions in `herewide.actions.json`, and `npx herewide actions check` until it reports no problem. A later `init` adds new operations offered to nobody, with a `review` note: never clear a note without the owner's decision.
+4. For actions you write yourself: put the existing function behind `run`; do not write the business logic again. Work the price out in `terms`, on the server; never take an amount from the request. Pass `idempotencyKey` to the payment provider. Throw `NotDone` only when it is certain that nothing happened; let every other error through.
+5. Confirmed results: give an action `outcome` (an order, booking or enquiry is counted once the server confirms it), or call `reportOutcome` from the server where the business confirms it outside an action. Never send form contents.
+6. The API key (scope `activity.write`) is set by the owner in the environment. Never in a page, never in chat.
+7. Verify before saying it works: start the app, then `npx herewide actions try <the actions address>`. Say "agents can use it" only for what `try` shows working, and say plainly what it shows as not connected (no API key, rules not reached): those parts are not working yet.
+8. Say to the owner that the rules are theirs to set, under AI Commerce, AI agent rules. Until they set any, agents HereWide cannot verify may look, and anything else waits for the owner's approval.
 
 Guide: https://herewide.com/developers/actions
 
@@ -95,7 +98,7 @@ Files it edited are put back byte for byte; files it added are deleted only whil
 
 ## After installing: findings and improvements
 
-- Connect what is sold: a confirmed order, booking or enquiry goes to `POST /v1/analytics/conversions` from the server, with `visitor_id` when the browser gave one (`herewide.visitor()`, only after consent).
+- Connect what is sold: a confirmed order, booking or enquiry is reported from the server (`reportOutcome` in `herewide/actions`, or `POST /v1/analytics/outcomes`; earlier sites use `POST /v1/analytics/conversions`), with `visitor_id` when the browser gave one (`herewide.visitor()`, only after consent).
 - Read findings with the MCP tool `herewide_findings` (`npx herewide mcp`; needs `HEREWIDE_API_KEY` with intelligence.read in the environment). Work only on an improvement whose status is `planned`, or ask first; the person reviews the change as any other.
 - Record what you changed with `herewide_improvement_note` and the commit or version that carries it. You cannot plan, publish or decide anything in HereWide.
 

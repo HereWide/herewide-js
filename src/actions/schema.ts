@@ -18,7 +18,7 @@ export type Checked = { ok: true; value: Record<string, unknown> } | { ok: false
 export interface InputShape { json: JsonSchema; check(value: unknown): Promise<Checked> }
 
 const isObj = (v: unknown): v is Record<string, unknown> => typeof v === 'object' && v !== null && !Array.isArray(v);
-const KNOWN = new Set(['type', 'description', 'title', 'default', 'examples', '$schema', '$id', 'enum', 'const', 'minimum', 'maximum', 'exclusiveMinimum', 'exclusiveMaximum', 'multipleOf', 'minLength', 'maxLength', 'pattern', 'format', 'items', 'minItems', 'maxItems', 'uniqueItems', 'properties', 'required', 'additionalProperties']);
+const KNOWN = new Set(['type', 'description', 'title', 'default', 'examples', 'example', 'deprecated', '$comment', '$schema', '$id', 'enum', 'const', 'minimum', 'maximum', 'exclusiveMinimum', 'exclusiveMaximum', 'multipleOf', 'minLength', 'maxLength', 'pattern', 'format', 'items', 'minItems', 'maxItems', 'uniqueItems', 'properties', 'required', 'additionalProperties']);
 /** The same as [...text].length (a letter outside the basic plane is one), without a list of letters per request. */
 const letters = (v: string): number => { let n = v.length; for (let i = 0; i < v.length - 1; i += 1) { const c = v.charCodeAt(i); if (c >= 0xd800 && c <= 0xdbff) { const d = v.charCodeAt(i + 1); if (d >= 0xdc00 && d <= 0xdfff) { n -= 1; i += 1; } } } return n; };
 /** Patterns are the action's own, fixed when it is defined: compiled once, kept. Bounded, as an action can also be defined from a description read at run time. */
@@ -38,7 +38,7 @@ const FORMATS: Record<string, (v: string) => boolean> = {
 /** Refuses a schema with anything in it this could not check. Called when the action is defined. */
 export function assertCheckable(s: unknown, at = 'input'): asserts s is JsonSchema {
   if (!isObj(s)) throw new Error(`${at} is not a JSON Schema object.`);
-  for (const k of Object.keys(s)) if (!KNOWN.has(k)) throw new Error(`${at} uses "${k}", which is not checked here. Use a schema library (such as Zod), or describe it with: ${[...KNOWN].slice(7).join(', ')}.`);
+  for (const k of Object.keys(s)) if (!KNOWN.has(k)) throw new Error(`${at} uses "${k}", which is not checked here. Use a schema library (such as Zod), or describe it with: ${[...KNOWN].slice(10).join(', ')}.`);
   // A limit written as text would be skipped when a request comes in.
   for (const k of NUMBERS) if (k in s && (typeof s[k] !== 'number' || !Number.isFinite(s[k]) || (k === 'multipleOf' && s[k] <= 0))) throw new Error(`${at}.${k} must be a number.`);
   for (const k of COUNTS) if (k in s && (!Number.isInteger(s[k]) || (s[k] as number) < 0)) throw new Error(`${at}.${k} must be a whole number.`);

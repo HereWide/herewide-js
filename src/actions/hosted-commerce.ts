@@ -26,6 +26,7 @@
 import { createHash, createHmac, timingSafeEqual } from 'node:crypto';
 import { NotDone, type Actions, type Outcome, type Payment } from './index';
 import type { Store } from './store';
+import { noEndSlash } from './paths';
 
 type Json = Record<string, unknown>;
 const isObj = (v: unknown): v is Json => typeof v === 'object' && v !== null && !Array.isArray(v);
@@ -74,7 +75,7 @@ async function readRaw(r: Request): Promise<Uint8Array | null> {
     const { done, value } = await reader.read();
     if (done) break;
     size += value.byteLength;
-    if (size > MOST_BYTES) { await reader.cancel().catch(() => undefined); return null; }
+    if (size > MOST_BYTES) { void reader.cancel().catch(() => undefined); return null; }
     chunks.push(value);
   }
   return Buffer.concat(chunks);
@@ -221,7 +222,7 @@ export function hostedCommerce(actions: Actions<unknown>, o: HostedCommerceOptio
     if (raw === null) return refuse(413, 'too_large', 'The request is too large.');
     const denied = await verify(r, raw, url.pathname + url.search);
     if (denied) return denied;
-    const tail = url.pathname.replace(/\/+$/, '');
+    const tail = noEndSlash(url.pathname);
     try {
       if (r.method === 'GET' && tail.endsWith('/health')) return reply(200, { ok: true, contract: MERCHANT_CONTRACT_VERSION });
       const orderId = /\/orders\/([^/]{1,120})$/.exec(tail)?.[1];

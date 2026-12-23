@@ -10,7 +10,7 @@ import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import Ajv2020 from 'ajv8/dist/2020.js';
 import { describe, expect, it } from 'vitest';
-import { createActions, fromOpenAPI, NotDone, type ActionEvent, type ActionsOptions, type OpenApiImportOptions, type Payment, type UcpOptions } from '../../src/actions/index';
+import { createActions, fromOpenAPI, grantKey, NotDone, type ActionEvent, type ActionsOptions, type OpenApiImportOptions, type Payment, type UcpOptions } from '../../src/actions/index';
 import { createHash, generateKeyPairSync } from 'node:crypto';
 import { deliver } from '../../src/actions/ucp-platform';
 
@@ -413,7 +413,7 @@ describe('one permission and transaction model, whatever the interface', () => {
     expect(Object.keys(books[0]!).sort()).toEqual(Object.keys(books[1]!).sort());
     // And through MCP, with the same id: the same order again.
     const viaMcp = await s.mcp('tools/call', { name: 'book_room', arguments: { ...night('sea', '2027-06-04'), request_id: K } }, { 'x-proof': 'good' });
-    expect(viaMcp.result.structuredContent).toEqual({ status: 'done', reference: 'B-1001', result: expect.any(Object), already_done: true });
+    expect(viaMcp.result.structuredContent).toEqual({ status: 'done', reference: 'B-1001', result: expect.any(Object), already_done: true, total: { amount_minor: 14000, currency: 'GBP', text: '£140.00' } });
     expect(s.api.bookings()).toHaveLength(1);
   });
 
@@ -828,6 +828,43 @@ describe('UCP Idempotency-Key and the owner\'s approval (found by the public ben
     const third = await s.u('POST', `/ucp/checkout-sessions/${c.body.id}/complete`, s.PAY, key);
     expect(third.body).toEqual(again.body);
     expect(s.api.bookings()).toHaveLength(1);
+  });
+});
+
+describe('a customer\'s own permission over UCP, on the business\'s own server', () => {
+  const GUESTS: Record<string, { id: string }> = { ada: { id: 'ada' } };
+  /** Who the booking was made for, by the inn's own code. */
+  const withGrants = () => setup({ actions: { userId: (u) => (u as { id: string }).id, grants: { audience: 'https://inn.example/api/actions', signingKey: grantKey().privateKey, user: (id) => GUESTS[id] ?? null } } });
+  const permit = (s: ReturnType<typeof setup>, limits: Record<string, unknown>, agent = 'agent.example') => s.actions.grants.issue({ user: GUESTS.ada!, agent, actions: ['room_price', 'book_room'], limits: { currency: 'GBP', ...limits }, expiresIn: 3600 });
+  const buy = async (s: ReturnType<typeof setup>, night_: string, token: string, headers: Record<string, string> = { 'x-proof': 'good' }) => {
+    const H = { ...headers, authorization: `Bearer ${token}` };
+    const c = await s.u('POST', '/ucp/checkout-sessions', checkout('sea', night_, 'ada@guest.test'), H);
+    return c.body.id ? s.u('POST', `/ucp/checkout-sessions/${c.body.id}/complete`, s.PAY, { ...H, 'idempotency-key': `grant-${night_}-0000000` }) : c;
+  };
+  const refused = (r: { status: number; body: Body }) => r.body.status !== 'completed';
+
+  it('orders within it, and is refused before anything is paid once it is over a limit, withdrawn, or in another agent\'s hands', async () => {
+    const s = withGrants(); const g = await permit(s, { maxAmountMinor: 20_000 });
+    expect((await buy(s, '2027-06-04', g.token)).body.status).toBe('completed');
+    expect(s.events.filter((e) => e.action === 'book_room').map((e) => [e.via, e.agent, e.status])).toEqual([['ucp', 'agent.example', 'done']]);
+    const [paid, booked] = [s.seen.length, s.api.bookings().length]; expect([paid, booked]).toEqual([1, 1]);
+    const small = await permit(s, { maxAmountMinor: 100 });
+    expect(refused(await buy(s, '2027-06-05', small.token))).toBe(true); expect(s.seen).toHaveLength(paid);
+    expect(refused(await buy(s, '2027-06-06', g.token, { 'x-proof': 'other' }))).toBe(true); expect(s.seen).toHaveLength(paid); // stolen
+    expect(refused(await buy(s, '2027-06-07', g.token, {}))).toBe(true); expect(s.seen).toHaveLength(paid); // nobody proved who is asking
+    await s.actions.grants.revoke(g.id);
+    expect(refused(await buy(s, '2027-06-08', g.token))).toBe(true);
+    expect([s.seen.length, s.api.bookings().length]).toEqual([paid, booked]);
+  });
+
+  it('is one permission whatever way it is used: what was spent over REST is gone over UCP, and the other way round', async () => {
+    const s = withGrants(); const g = await permit(s, { maxAmountMinor: 20_000, maxTotalMinor: 30_000 }); // two nights at £140
+    const H = { 'x-proof': 'good', authorization: `Bearer ${g.token}` };
+    expect(await s.rest('book_room', night('sea', '2027-07-01'), { ...H, 'idempotency-key': 'grant-rest-00000001' })).toMatchObject({ body: { status: 'done' } });
+    expect((await buy(s, '2027-07-02', g.token)).body.status).toBe('completed');
+    expect(refused(await buy(s, '2027-07-03', g.token))).toBe(true);
+    expect(await s.rest('book_room', night('sea', '2027-07-04'), { ...H, 'idempotency-key': 'grant-rest-00000002' })).toMatchObject({ body: { status: 'refused', reason: 'grant_limit' } });
+    expect(s.api.bookings()).toHaveLength(2);
   });
 });
 

@@ -42,7 +42,8 @@ import { parseProductList, productLines } from './products';
 import { readManifest } from './manifest';
 import { cspEdits, cspFindings } from './csp';
 import { notOnNpm, onNpm } from './registry';
-import { actionsInit, actionsTry } from './actions-cli';
+import { actionsCheck, actionsInit, actionsRemove, actionsTry, hasRecordedActions } from './actions-cli';
+import { actionsServe } from './actions-serve';
 
 const MARK: Record<Check['level'], string> = { pass: 'ok  ', fail: 'FAIL', warn: 'warn', info: 'info' };
 
@@ -74,6 +75,7 @@ export async function run(argv: string[], out: (line: string) => void = console.
     allowPositionals: true,
     args: rest,
     options: {
+      port: { type: 'string' },
       issuer: { type: 'string' },
       'redirect-uri': { type: 'string' },
       'client-id': { type: 'string' },
@@ -87,6 +89,7 @@ export async function run(argv: string[], out: (line: string) => void = console.
       'supabase-auth-issuer': { type: 'string' },
       'check-only': { type: 'boolean', default: false },
       'site-url': { type: 'string' },
+      url: { type: 'string' },
       check: { type: 'boolean', default: false },
       'project-key': { type: 'string' },
       package: { type: 'string' },
@@ -156,8 +159,20 @@ export async function run(argv: string[], out: (line: string) => void = console.
   }
   if (command === 'mcp') return serveMcp();
   if (command === 'actions' && positionals[0] === 'init') return actionsInit({ dir: values.dir!, from: values.from, dryRun: values['dry-run'], force: values.force }, out);
-  if (command === 'actions' && positionals[0] === 'try') return actionsTry(positionals[1], out);
-  if (command === 'actions') { out('Usage: herewide actions init [--from openapi.json] [--dir .] [--dry-run] [--force]   |   herewide actions try <address of your actions>'); return 2; }
+  if (command === 'actions' && positionals[0] === 'try') return actionsTry(positionals[1], out, fetch, { dir: values.dir!, siteUrl: values['site-url'], verbose: values.verbose, projectKey: values['project-key'], origin: resolveOrigin(values.origin) });
+  if (command === 'actions' && positionals[0] === 'check') return actionsCheck({ dir: values.dir!, verbose: values.verbose, url: values.url }, out);
+  if (command === 'actions' && positionals[0] === 'serve') return actionsServe({ dir: values.dir!, port: values.port === undefined ? undefined : Number(values.port) }, out);
+  if (command === 'actions' && positionals[0] === 'remove') return actionsRemove({ dir: values.dir!, dryRun: values['dry-run'] }, out);
+  if (command === 'actions') { out('Usage: herewide actions init [--from openapi.json or its address] [--dir .] [--dry-run] [--force]   |   herewide actions serve [--port 4100]   |   herewide actions check [--verbose] [--url <address of your running actions>]   |   herewide actions try <address of your actions> [--site-url <a page>] [--verbose]   |   herewide actions remove [--dry-run]'); return 2; }
+  // `herewide remove` takes out what `actions init` recorded too (it is in the same record, under its own name).
+  if ((command === 'remove' || command === 'uninstall' || (command === 'install' && values.remove)) && !values.products && hasRecordedActions(values.dir!)) {
+    const code = await actionsRemove({ dir: values.dir!, dryRun: values['dry-run'] }, out);
+    if (code !== 0) return code;
+    let rest = null;
+    try { rest = readManifest(values.dir!); } catch { rest = null; }
+    if (!rest?.products.length) return 0; // nothing else was installed
+    out('');
+  }
   if (command === 'crawlers') {
     if (positionals[0] !== 'import' || !positionals[1]) { out('Usage: herewide crawlers import <access-log-file> --project-key pk_… [--origin <HereWide origin>] [--source-id www] [--site-version 1.0.0] [--no-ip] [--dry-run]   (API key from HEREWIDE_API_KEY, scope activity.write)'); return 2; }
     const origin = resolveOrigin(values.origin);
@@ -400,7 +415,7 @@ function add(feature: string | undefined, dir: string, siteUrl: string | undefin
 }
 
 function usage(out: (line: string) => void): number {
-  out('HereWide: put it on your website with one command.\n\n  npx herewide install              find the site, sign in in your browser, install\n  npx herewide doctor --site-url <your site>   check that it works\n  npx herewide remove               undo exactly what install did\n\nMore:\n  herewide install [--project-key pk_…] [--products measurement,forms,errors,commerce,mcp|all] [--site-url <your site>] [--origin <HereWide origin>] [--consent external|none] [--allow-csp] [--force-site] [--dir .] [--dry-run] [--no-verify] [--verbose] [--wait]\n  herewide install --list           what this site is and what is installed; changes nothing\n  herewide remove [--products <list>] [--dry-run] [--offline] [--keep-shop]\n  herewide doctor [--project-key pk_…] [--site-url <your site>] [--origin <HereWide origin>] [--dir .] [--wait [--wait-seconds 120]]\n  herewide setup --project-key pk_… [--products analytics,speed,consent,monitoring,email,customers,accounts,automations,replay,surveys,flags,operations,ai] [--dir .] [--dry-run]   (or --remove)\n  herewide add skill [--assistant claude|codex|cursor|gemini|all] [--dir .] [--remove] [--dry-run]\n  herewide add mcp --project-key pk_… [--dry-run] [--dir .] [--package <path to a @herewide/sdk-mcp package file>]   (or --remove)\n  herewide add commerce [--adapter hosted|http|woocommerce] [--merchant <shop address>] [--site-url <your site>] [--store-url <woocommerce>] [--authority off|accept|require] [--origin <HereWide origin>] [--project <id>] [--offline] [--sample] [--verify [--wait-seconds N]] [--no-browser] [--dir .] [--dry-run]   (sandbox only; --remove takes out what it wrote, --keep-shop skips disconnecting the shop; --disconnect [--merchant <shop>] only disconnects)\n  herewide login --commerce [--site-url <your site>] [--store-url <woocommerce>] [--slug <shop address>] [--project <id>] [--rotate-secret] [--origin <HereWide origin>]\n  herewide add buyer [--project <id>] [--origin <HereWide origin>] [--dir .]   (a SANDBOX buying agent; or --remove to revoke it)\n  herewide doctor --commerce [--merchant <shop address>] [--site-url <your site>] [--origin <HereWide origin>] [--wait-seconds N]\n  herewide crawlers import <access-log-file> --project-key pk_… [--dry-run] [--no-ip]\n  herewide actions init [--from openapi.json] [--dir .] [--dry-run] [--force]   (offer what your business does to AI agents: REST, MCP, WebMCP)\n  herewide actions try <address of your actions>   (what agents see there, and one read call the way they make it)\n  herewide mcp                      (Model Context Protocol server on stdio, for AI assistants)\n  herewide verify --issuer <url> [--redirect-uri <url>]\n  herewide supabase --issuer <url> --client-id <id> [--schema public,app] [--supabase-auth-issuer <url>] [--check-only]\n  herewide init --framework next|express --issuer <url> --client-id <id> --redirect-uri <url> [--scopes "openid profile email"] [--dir .] [--force] [--scaffold] [--starter-session]\n  herewide --version');
+  out('HereWide: one command each, and each one undoes exactly what it did.\n\n  See what your website does for the business (visits, results, each release compared):\n  npx herewide install              find the site, sign in in your browser, install\n  npx herewide doctor --site-url <your site>   check that it works\n  npx herewide remove               undo exactly what install did\n\n  Let AI agents use what your app already does (REST, MCP and WebMCP from one definition):\n  npx herewide actions init --dry-run   what it found, what it would offer, what needs your decision\n  npx herewide actions try <address>    after starting your app: what agents see, and what is not connected yet\n\n  Let your coding assistant do it (Claude Code, Codex, Cursor, Gemini):\n  npx herewide add skill\n\nMore:\n  herewide install [--project-key pk_…] [--products measurement,forms,errors,commerce,mcp|all] [--site-url <your site>] [--origin <HereWide origin>] [--consent external|none] [--allow-csp] [--force-site] [--dir .] [--dry-run] [--no-verify] [--verbose] [--wait]\n  herewide install --list           what this site is and what is installed; changes nothing\n  herewide remove [--products <list>] [--dry-run] [--offline] [--keep-shop]\n  herewide doctor [--project-key pk_…] [--site-url <your site>] [--origin <HereWide origin>] [--dir .] [--wait [--wait-seconds 120]]\n  herewide setup --project-key pk_… [--products analytics,speed,consent,monitoring,email,customers,accounts,automations,replay,surveys,flags,operations,ai] [--dir .] [--dry-run]   (or --remove)\n  herewide add skill [--assistant claude|codex|cursor|gemini|all] [--dir .] [--remove] [--dry-run]\n  herewide add mcp --project-key pk_… [--dry-run] [--dir .] [--package <path to a @herewide/sdk-mcp package file>]   (or --remove)\n  herewide add commerce [--adapter hosted|http|woocommerce] [--merchant <shop address>] [--site-url <your site>] [--store-url <woocommerce>] [--authority off|accept|require] [--origin <HereWide origin>] [--project <id>] [--offline] [--sample] [--verify [--wait-seconds N]] [--no-browser] [--dir .] [--dry-run]   (sandbox only; --remove takes out what it wrote, --keep-shop skips disconnecting the shop; --disconnect [--merchant <shop>] only disconnects)\n  herewide login --commerce [--site-url <your site>] [--store-url <woocommerce>] [--slug <shop address>] [--project <id>] [--rotate-secret] [--origin <HereWide origin>]\n  herewide add buyer [--project <id>] [--origin <HereWide origin>] [--dir .]   (a SANDBOX buying agent; or --remove to revoke it)\n  herewide doctor --commerce [--merchant <shop address>] [--site-url <your site>] [--origin <HereWide origin>] [--wait-seconds N]\n  herewide crawlers import <access-log-file> --project-key pk_… [--dry-run] [--no-ip]\n  herewide actions init [--from openapi.json|http://…/openapi.json] [--dir .] [--dry-run] [--force]   (offer what your business does to AI agents: REST, MCP, WebMCP)\n  herewide actions check [--verbose]   (what would be offered, and what is missing, from the files alone)\n  herewide actions try <address of your actions> [--site-url <a page>] [--verbose]   (what agents see there, one read call the way they make it, and what is connected)\n  herewide actions serve [--port 4100]   (for an app in any language: offers what you allowed in herewide.actions.json, no code)\n  herewide actions remove [--dry-run]   (takes out exactly what actions init wrote)\n  herewide mcp                      (Model Context Protocol server on stdio, for AI assistants)\n  herewide verify --issuer <url> [--redirect-uri <url>]\n  herewide supabase --issuer <url> --client-id <id> [--schema public,app] [--supabase-auth-issuer <url>] [--check-only]\n  herewide init --framework next|express --issuer <url> --client-id <id> --redirect-uri <url> [--scopes "openid profile email"] [--dir .] [--force] [--scaffold] [--starter-session]\n  herewide --version');
   return 2;
 }
 

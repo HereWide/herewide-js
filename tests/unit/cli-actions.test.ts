@@ -7,7 +7,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { afterEach, describe, expect, it } from 'vitest';
-import { actionsInit, actionsSource, actionsTry, operationsOf } from '../../src/actions-cli';
+import { actionsInit, actionsSource, actionsTry, askRunning, operationsOf } from '../../src/actions-cli';
 import * as library from '../../src/actions/index';
 
 const SPEC = {
@@ -114,8 +114,27 @@ describe('herewide actions try, against the generated file served for real', () 
   it('says plainly when nothing answers, or the address is not the actions', async () => {
     const o = lines();
     expect(await actionsTry(undefined, o.out)).toBe(2);
+    // An MCP address that asks for the customer's permission first answers 401 with where to ask: right, not a fault.
+    const asking = lines(); const mcp = (async (u: string) => (String(u).endsWith('/mcp') ? new Response('{}', { status: 401, headers: { 'www-authenticate': 'Bearer resource_metadata="http://localhost:3000/.well-known/oauth-protected-resource/api/actions"' } })
+      : String(u).endsWith('/api/actions') ? Response.json({ actions: [{ name: 'opening_hours', title: 'Opening hours', risk: 'read', input: {} }] }) : String(u).endsWith('/openapi.json') ? Response.json({ paths: {} }) : new Response('', { status: String(u).endsWith('/webmcp.js') ? 200 : 404 }))) as unknown as typeof fetch;
+    expect(await actionsTry('http://localhost:3000/api/actions', asking.out, mcp)).toBe(0);
+    expect(asking.l.join('\n')).toMatch(/ok {4}MCP .*asks your customer to sign in and allow it first/); expect(asking.l.join('\n')).not.toContain('do not answer as they should');
+    // A site that sends everybody without an account to its sign-in page (Supabase's own starter does): said as it is, with the line that puts it right.
+    const sent = lines(); const login = (async () => { const r = new Response('<html>Login</html>', { headers: { 'content-type': 'text/html' } }); Object.defineProperties(r, { redirected: { value: true }, url: { value: 'http://localhost:3000/auth/login' } }); return r; }) as typeof fetch;
+    expect(await actionsTry('http://localhost:3000/api/actions', sent.out, login)).toBe(1);
+    expect(sent.l.join('\n')).toContain('sent it on to /auth/login'); expect(sent.l.join('\n')).toContain("if (!signedIn && !request.nextUrl.pathname.startsWith('/api/actions/')) return NextResponse.redirect"); expect(sent.l.join('\n')).not.toContain("NextResponse.next()");
+    expect((await askRunning('http://localhost:3000/api/actions', login)).note).toContain('/auth/login');
     expect(await actionsTry('http://localhost:3000/api/actions', o.out, (async () => { throw new Error('ECONNREFUSED'); }) as typeof fetch)).toBe(1);
     expect(o.l.join('\n')).toMatch(/Nothing answers/);
     expect(await actionsTry('http://localhost:3000/', o.out, (async () => new Response('<html>', { status: 200 })) as typeof fetch)).toBe(1);
+  });
+});
+
+describe('discovery: a route that reads who is signed in is never suggested for everybody', () => {
+  it('recognises the usual ways a handler reads the signed-in person, and nothing else', async () => {
+    const { readsSignIn } = await import('../../src/discover-actions');
+    for (const t of ['const s = await auth()', 'req.headers.authorization', 'const c = cookies().get("sid")', 'if (!req.user) return', 'await getServerSession(opts)', 'jwt.verify(token, key)'])
+      expect(readsSignIn(t), t).toEqual(['reads who is signed in']);
+    for (const t of ['return Response.json(menu)', 'const author = "Ada"', 'res.json(prices)']) expect(readsSignIn(t), t).toEqual([]);
   });
 });

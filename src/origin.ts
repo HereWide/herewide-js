@@ -29,7 +29,7 @@ export function resolveOrigin(flag: string | undefined, env: NodeJS.ProcessEnv =
 }
 
 /** The tool's own version: the same as its package.json. */
-export const VERSION = '0.2.2';
+export const VERSION = '0.2.3';
 
 /** ` --origin <address>` when the person chose an address other than this build's default, so a command we print for them reaches the same service. */
 export const originArg = (origin: string, channel: 'published' | 'local' = BUILD_CHANNEL): string => (origin.replace(/\/+$/, '') === defaultOrigin(channel) ? '' : ` --origin ${origin.replace(/\/+$/, '')}`);

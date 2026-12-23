@@ -1,6 +1,8 @@
 import { existsSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { spawnSync } from 'node:child_process';
 import { join, relative, resolve } from 'node:path';
+import { sha256 } from './manifest';
+import { stillUsed, usedLines } from './still-used';
 
 /**
  * `herewide add mcp`: adds MCP Analytics to an MCP server project in one command.
@@ -216,29 +218,36 @@ function finish(root: string, input: McpInstallInput, lines: string[], _pkg: Rec
 /** The Python helper shipped with the CLI. */
 export const PY_HELPER = 'actfor_mcp.py';
 const PY_HEADER = '"""HereWide MCP Analytics helper';
+/** The helper as the versions before 0.2.0 wrote it. A helper that is neither this nor today's holds somebody's own work. */
+const PY_EARLIER = ['aa35dc91d7faa415e87f8e226ec09f5486474fb3738338fd3a516ece01ff1533'];
 const pyHelperSource = (): string => readFileSync(new URL('../templates/python/actfor_mcp.py', import.meta.url), 'utf8');
 
 function pythonOrNothing(root: string, input: McpInstallInput, lines: string[], hasNodePackage = false): McpInstallResult {
   const py = ['pyproject.toml', 'requirements.txt', 'requirements-dev.txt'].some((f) => existsSync(join(root, f)) && /(^|["'\s])mcp(\[[^\]]*\])?\s*([<>=~!"',]|$)/m.test(readFileSync(join(root, f), 'utf8')));
   const helper = join(root, PY_HELPER);
-  const ours = existsSync(helper) && readFileSync(helper, 'utf8').startsWith(PY_HEADER);
+  const text = existsSync(helper) ? readFileSync(helper, 'utf8').replace(/\r\n/g, '\n') : '';
+  const ours = text.startsWith(PY_HEADER);
+  const changed = ours && text !== pyHelperSource().replace(/\r\n/g, '\n') && !PY_EARLIER.includes(sha256(text));
   const env = join(root, '.env.example');
   const verb = (x: string) => (input.dryRun ? `would ${x}` : x.replace(/^(remove|write|update)/, (m) => ({ remove: 'removed', write: 'wrote', update: 'updated' })[m] ?? m));
 
   if (input.remove) {
-    let changed = false;
-    if (ours) { if (!input.dryRun) rmSync(helper); lines.push(`${verb('remove')} ${PY_HELPER}`); changed = true; }
+    const uses = ours && !changed ? stillUsed(root, new Map([[PY_HELPER, null]])).get(PY_HELPER) : undefined;
+    let found = ours;
+    if (changed) lines.push(`kept ${PY_HELPER} (you changed it: delete it yourself if you do not need it)`);
+    else if (uses) lines.push(...usedLines(PY_HELPER, uses, ''));
+    else if (ours) { if (!input.dryRun) rmSync(helper); lines.push(`${verb('remove')} ${PY_HELPER}`); }
     if (existsSync(env)) {
       const cur = readFileSync(env, 'utf8');
       const out = cur.replace(new RegExp(`\\r?\\n?${ENV_START}[\\s\\S]*?${ENV_END}\\r?\\n?`), '\n').replace(/^\n+/, '');
       if (out !== cur) {
         if (!out.trim()) { if (!input.dryRun) rmSync(env); lines.push(`${verb('remove')} .env.example (it held only HereWide entries)`); }
         else { if (!input.dryRun) writeFileSync(env, out); lines.push(`${verb('update')} .env.example (HereWide entries removed)`); }
-        changed = true;
+        found = true;
       }
     }
-    if (!py && !changed) return { code: 0, lines: [...lines, 'Nothing from herewide add mcp was found.'] };
-    lines.push(changed ? 'Also delete the lines you added to your server: "from actfor_mcp import …", "analytics = ActForAnalytics(…)", each "@analytics.tool(…)" and "analytics.shutdown()". Python will stop at the import until you do.' : 'Nothing from herewide add mcp was found.',
+    if (!py && !found) return { code: 0, lines: [...lines, 'Nothing from herewide add mcp was found.'] };
+    lines.push(found ? 'Also delete the lines you added to your server: "from actfor_mcp import …", "analytics = ActForAnalytics(…)", each "@analytics.tool(…)" and "analytics.shutdown()". Python will stop at the import until you do.' : 'Nothing from herewide add mcp was found.',
       'Revoke the API key in the dashboard (Developers page) if nothing else uses it.');
     return { code: 0, lines };
   }
@@ -250,7 +259,8 @@ function pythonOrNothing(root: string, input: McpInstallInput, lines: string[], 
   if (existsSync(helper) && !ours) return { code: 1, lines: [...lines, `Not changed: ${PY_HELPER} already exists and was not written by HereWide. Rename yours, or copy the helper in by hand.`] };
 
   const src = pyHelperSource();
-  if (!ours || readFileSync(helper, 'utf8') !== src) { if (!input.dryRun) writeFileSync(helper, src); lines.push(`${verb(ours ? 'update' : 'write')} ${PY_HELPER} (one file, standard library only: no new dependency)`); }
+  if (changed) lines.push(`kept ${PY_HELPER} (you changed it: left as it is)`);
+  else if (!ours || readFileSync(helper, 'utf8') !== src) { if (!input.dryRun) writeFileSync(helper, src); lines.push(`${verb(ours ? 'update' : 'write')} ${PY_HELPER} (one file, standard library only: no new dependency)`); }
   const block = [ENV_START, `HEREWIDE_PROJECT_KEY=${input.projectKey}`, `HEREWIDE_API_URL=${input.origin}`, 'HEREWIDE_API_KEY=   # project MCP tab > Create an API key for this project (scope activity.write, limited to this project). Server-side only', ENV_END].join('\n');
   const cur = existsSync(env) ? readFileSync(env, 'utf8') : '';
   const upd = cur.includes(ENV_START) ? cur.replace(new RegExp(`${ENV_START}[\\s\\S]*?${ENV_END}`), block) : `${cur}${cur && !cur.endsWith('\n') ? '\n' : ''}${block}\n`;

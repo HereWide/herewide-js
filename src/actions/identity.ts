@@ -12,7 +12,7 @@
  *
  * Keys are fetched only from the operators in `trust`, never from an address a request brings along.
  */
-import { createHash, createPublicKey, verify, type KeyObject } from 'node:crypto';
+import { createHash, createPrivateKey, createPublicKey, sign, verify, type KeyObject } from 'node:crypto';
 
 /**
  * Proves who is calling, or answers null. Anything of yours that proves it fits here too: an OAuth client, a key you issued, a client certificate.
@@ -194,7 +194,13 @@ export function verifySignatures(o: SignatureOptions): AgentVerifier {
       if (!bytes) { broken('there is no Ed25519 signature under this label'); continue; }
       const key = await keyOf(u.host, `${u.origin}${DIRECTORY}`, keyid);
       if (!key) { broken(`${u.host} publishes no such key`); continue; }
-      const made = hosts.some((h) => { const b = base(r, i, h, agents); return b !== null && verify(null, Buffer.from(b, 'utf8'), key, Buffer.from(bytes, 'base64')); });
+      // Your hosts as signed (never the request's Host header alone). On this machine while you develop, a loopback name you listed without a port
+      // (localhost, 127.0.0.1, *.localhost) also counts with the port the request came in on (localhost:3000). A public name never does: another service
+      // on another port of the same name is not yours to trust (security review, 22 December 2026); list cabins.example:8443 itself if you serve there.
+      const at = (() => { try { return new URL(r.url); } catch { return null; } })();
+      const loopback = (h: string) => /^(localhost|127\.0\.0\.1|\[::1\])$|\.localhost$/.test(h);
+      const tried = at?.port && loopback(at.hostname.toLowerCase()) && hosts.includes(at.hostname.toLowerCase()) && !hosts.includes(at.host.toLowerCase()) ? [...hosts, at.host.toLowerCase()] : hosts;
+      const made = tried.some((h) => { const b = base(r, i, h, agents); return b !== null && verify(null, Buffer.from(b, 'utf8'), key, Buffer.from(bytes, 'base64')); });
       if (!made) { broken('the signature does not match this request'); continue; }
       if (i.covered.some((c) => c.name === 'content-digest') && !(await bodyMatches(r))) { broken('the body is not the one that was signed'); continue; }
       return { name: u.host };
@@ -202,4 +208,45 @@ export function verifySignatures(o: SignatureOptions): AgentVerifier {
     if (bad !== null) throw new BadSignature(bad);
     return null;
   };
+}
+
+export interface AgentSigning {
+  /** Your operator's host name, as you publish it: your keys are at https://{operator}/.well-known/http-message-signatures-directory. */
+  operator: string;
+  /** Your Ed25519 private key (a KeyObject, or PEM). It never leaves your process. */
+  key: KeyObject | string;
+  /** How long the signature holds, in seconds. Default 60. */
+  lifeSeconds?: number;
+}
+
+/**
+ * The other side of verifySignatures, for whoever builds an AI agent (and for testing your own site as a verified agent): signs a request the way the web bot
+ * auth draft profiles HTTP Message Signatures (RFC 9421), Ed25519, keyid the JWK thumbprint, tag web-bot-auth. It covers the host and the Signature-Agent
+ * header (what the draft asks), and also the method, the path and, with a body, its Content-Digest (RFC 9530), so a captured signature cannot be used for
+ * another request while it holds. Answers a new Request with the headers added; the original is not changed. A site verifies it only if it trusts your
+ * operator and your key.
+ *
+ *   const signed = await signAgentRequest(new Request('https://cabins.example/api/actions/mcp', { method: 'POST', body }), { operator: 'agent.example', key });
+ */
+export async function signAgentRequest(request: Request, o: AgentSigning): Promise<Request> {
+  const operator = o.operator.trim().toLowerCase();
+  if (!/^[a-z0-9.-]+(:\d{1,5})?$/.test(operator)) throw new Error(`signAgentRequest: "${o.operator}" is not a host name, such as agent.example.`);
+  const key = typeof o.key === 'string' ? createPrivateKey(o.key) : o.key;
+  if (key.asymmetricKeyType !== 'ed25519') throw new Error('signAgentRequest: the key is Ed25519 (generateKeyPairSync(\'ed25519\')).');
+  const x = String(createPublicKey(key).export({ format: 'jwk' }).x);
+  const created = Math.floor(Date.now() / 1000);
+  const agent = `"https://${operator}"`;
+  const url = new URL(request.url);
+  const body = request.body ? Buffer.from(await request.clone().arrayBuffer()) : null;
+  const digest = body ? `sha-256=:${createHash('sha256').update(body).digest('base64')}:` : null;
+  const covered = ['"@authority"', '"signature-agent";key="a"', '"@method"', '"@path"', ...(digest ? ['"content-digest"'] : [])];
+  const value: Record<string, string> = { '"@authority"': url.host, '"signature-agent";key="a"': agent, '"@method"': request.method.toUpperCase(), '"@path"': url.pathname, '"content-digest"': digest ?? '' };
+  const params = `(${covered.join(' ')});created=${created};expires=${created + (o.lifeSeconds ?? 60)};keyid="${thumbprint(x)}";tag="web-bot-auth"`;
+  const base = [...covered.map((c) => `${c}: ${value[c]}`), `"@signature-params": ${params}`].join('\n');
+  const headers = new Headers(request.headers);
+  if (digest) headers.set('content-digest', digest);
+  headers.set('signature-agent', `a=${agent}`);
+  headers.set('signature-input', `a=${params}`);
+  headers.set('signature', `a=:${sign(null, Buffer.from(base, 'utf8'), key).toString('base64')}:`);
+  return new Request(request, { headers, ...(body ? { body, duplex: 'half' } : {}) } as RequestInit);
 }

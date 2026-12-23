@@ -50,10 +50,12 @@ import { buildCheckout, completionPayment, deliveryChosen, InvalidRequest, parse
 import type { CatalogueItem, FulfilmentOptionQuote, UcpPostalAddress } from '../vendor/core/ucp/quote-types';
 import { capabilityAvailableAt, profileAt, responseTo, splitVersionPath, UCP_V0408, UCP_V0825, versionProfileUrl, WIRE_VERSIONS, type WireVersion } from '../vendor/core/ucp/versions';
 import { json, readJson, type Handler } from './http';
+import { grantToken } from './grants';
 import type { AgentVerifier } from './identity';
 import { NotDone, type Actions, type Caller, type Outcome, type Payment } from './index';
 import type { Store } from './store';
 import { deliver, intersect, NegotiationFailure, platformReader, signingKeyFrom, signWebhook, type PlatformProfile, type UcpPlatform, type UcpSigningKey } from './ucp-platform';
+import { noEndSlash } from './paths';
 
 export type { UcpPlatform, UcpSigningKey } from './ucp-platform';
 
@@ -262,16 +264,19 @@ export function ucpHandlers(actions: Actions<unknown>, kept: { store: Store; sco
   });
 
   /** Who is calling. A signature that does not hold is never taken for no signature. */
-  async function who(r: Request): Promise<Caller | Response> {
+  /** A grant a person gave this agent (an OAuth bearer token) travels with every call it makes here, and is checked on each. */
+  async function who(r: Request): Promise<(Caller & { grantToken?: string }) | Response> {
+    const g = grantToken(r);
+    const granted = g ? { grantToken: g } : {};
     let proven: { name: string } | null = null;
     try { proven = (await o.agents?.(r)) ?? null; } catch (e) {
       return (e as Error | null)?.name === 'BadSignature' ? failure(401, 'signature_invalid', 'The signature on this request does not hold. Nothing was done.') : failure(503, 'unavailable', 'It could not be checked who is calling. Nothing was done.', { 'retry-after': '5' });
     }
-    if (proven?.name) return { via: 'ucp', agent: proven.name, identity: 'verified', user: null };
+    if (proven?.name) return { via: 'ucp', agent: proven.name, identity: 'verified', user: null, ...granted };
     const profile = /profile="([^"]{1,500})"/.exec(r.headers.get('ucp-agent') ?? '')?.[1];
     let named: string | null = null;
     try { named = profile ? new URL(profile).hostname : null; } catch { named = null; }
-    return { via: 'ucp', agent: named, identity: named ? 'declared' : 'unknown', user: null };
+    return { via: 'ucp', agent: named, identity: named ? 'declared' : 'unknown', user: null, ...granted };
   }
   const mine = (owner: string | null, c: Caller) => owner === null || (c.identity === 'verified' && c.agent === owner);
 
@@ -584,7 +589,7 @@ export function ucpHandlers(actions: Actions<unknown>, kept: { store: Store; sco
     if (o.hosts && !o.hosts.some((h) => h.toLowerCase() === (r.headers.get('host') ?? url.host).toLowerCase())) return failure(421, 'misdirected', 'This host is not served here.');
     const method = r.method.toUpperCase();
     const origin = o.origin ?? url.origin;
-    const p = url.pathname.replace(/\/+$/, '');
+    const p = noEndSlash(url.pathname);
     const leaf = p === `/.well-known/ucp/${UCP_V0408}` || p === `${base}/${UCP_V0408}/.well-known/ucp`;
     if (p === '/.well-known/ucp' || leaf) return method === 'GET' ? json(200, profileAtVersion(origin, leaf ? UCP_V0408 : UCP_VERSION), { 'cache-control': 'public, max-age=300' }) : failure(405, 'method_not_allowed', 'Use GET.');
     if (!p.startsWith(`${base}/`)) return failure(404, 'not_found', 'There is nothing at this address.');

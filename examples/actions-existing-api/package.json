@@ -1,0 +1,10 @@
+{
+  "name": "actions-existing-api-example",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "description": "An existing REST API with an OpenAPI description, offered over REST, MCP and UCP checkout without rewriting it.",
+  "scripts": { "check": "node run.mjs" },
+  "engines": { "node": ">=22.12.0" },
+  "dependencies": { "herewide": "^0.2.2", "@modelcontextprotocol/sdk": "1.32.2" }
+}

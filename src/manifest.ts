@@ -172,21 +172,34 @@ export function deleteManifest(dir: string): void {
   try { if (readdirSync(join(root, MANIFEST_DIR)).length === 0) rmdirSync(join(root, MANIFEST_DIR)); } catch { /* absent */ }
 }
 
-export type Undo = { path: string; outcome: 'deleted' | 'restored' | 'markers-removed' | 'kept' | 'already' };
+export type Undo = { path: string; outcome: 'deleted' | 'restored' | 'markers-removed' | 'kept' | 'used' | 'already'; /** The lines of the project that use a file that stays. */ uses?: string[]; /** The file stays and still loads HereWide's website script. */ loads?: boolean };
+
+/** What a recorded file will hold once this change is taken out: null when it is deleted. Pure. */
+export function without(now: Buffer, c: Change, strip: (source: string) => string): string | null {
+  if (c.action === 'created') return isAsLeft(now, c) ? null : strip(now.toString('utf8'));
+  return c.before && isAsLeft(now, c) ? Buffer.from(c.before, 'base64').toString('utf8') : strip(now.toString('utf8'));
+}
 
 /**
  * Takes out one recorded change. `strip` removes this product's marked lines from a file the person has changed since (the fallback).
- * Never touches a file that is not in the record.
+ * Never touches a file that is not in the record. `used`: files HereWide wrote that the project's own code uses (still-used.ts): they stay.
  */
-export function undo(dir: string, c: Change, strip: (source: string) => string, dryRun: boolean): Undo {
+export function undo(dir: string, c: Change, strip: (source: string) => string, dryRun: boolean, used: ReadonlyMap<string, string[]> = new Map()): Undo {
   const abs = safeRecordedPath(dir, c.path);
   if (abs === null) throw new UnsafeManifestError();
   if (!existsSync(abs)) return { path: c.path, outcome: 'already' };
   const now = readFileSync(abs);
   if (c.action === 'created') {
-    if (!isAsLeft(now, c)) return { path: c.path, outcome: 'kept' };
-    if (!dryRun) rmSync(abs);
-    return { path: c.path, outcome: 'deleted' };
+    const uses = used.get(c.path);
+    if (isAsLeft(now, c) && !uses) {
+      if (!dryRun) rmSync(abs);
+      return { path: c.path, outcome: 'deleted' };
+    }
+    // It stays, with the person's own work or because their code uses it. HereWide's marked lines still come out of it.
+    const text = now.toString('utf8');
+    const out = strip(text);
+    if (out !== text && !dryRun) writeFileSync(abs, out);
+    return { path: c.path, outcome: uses ? 'used' : 'kept', ...(uses ? { uses } : {}), loads: /\/herewide\.js\b/.test(out) };
   }
   if (c.before && isAsLeft(now, c)) {
     if (!dryRun) writeFileSync(abs, Buffer.from(c.before, 'base64'));
@@ -213,20 +226,26 @@ export function removeEmptyFolders(dir: string, folders: string[], dryRun: boole
 
 /* ------------------------------------------------------------------------------------------------ a step that was stopped half-way */
 
+/** What a run says about an earlier one that was stopped half-way. */
+export const recoveredLines = (r: { restored: string[]; saved: string[] }): string[] => [
+  `An earlier run here was stopped half-way. HereWide put ${r.restored.length === 1 ? 'its file' : `those ${r.restored.length} files`} back exactly as ${r.restored.length === 1 ? 'it was' : 'they were'} first.`,
+  ...(r.saved.length ? [`Changed since then, so a copy was kept: ${r.saved.join(', ')}. Compare, then delete ${r.saved.length === 1 ? 'it' : 'them'}.`] : []),
+];
+
 /**
  * Before a step writes its files, the exact earlier bytes of each are saved here. If the command is stopped or killed before the step is
  * recorded, the next run (install or remove) puts every one of them back first, so a project is never left half-changed.
  */
 export const PENDING_FILE = '.herewide/pending.json';
 
-export function writePending(dir: string, paths: string[]): void {
+export function writePending(dir: string, writes: Array<{ path: string; content: string }>): void {
   const root = resolve(dir);
-  const files: Array<{ path: string; before: string | null }> = [];
+  const files: Array<{ path: string; before: string | null; wrote: string }> = [];
   const folders = new Set<string>();
-  for (const p of paths) {
+  for (const { path: p, content } of writes) {
     const abs = safeRecordedPath(root, p);
     if (abs === null) continue;
-    files.push({ path: p, before: existsSync(abs) ? readFileSync(abs).toString('base64') : null });
+    files.push({ path: p, before: existsSync(abs) ? readFileSync(abs).toString('base64') : null, wrote: sha256(lf(Buffer.from(content))) });
     for (let d = dirname(abs); d !== root && d.startsWith(root + sep) && !existsSync(d); d = dirname(d)) folders.add(relative(root, d).split(sep).join('/'));
   }
   const path = join(root, PENDING_FILE);
@@ -242,19 +261,34 @@ export function clearPending(dir: string): void {
   try { if (readdirSync(join(root, MANIFEST_DIR)).length === 0) rmdirSync(join(root, MANIFEST_DIR)); } catch { /* absent or not empty */ }
 }
 
-/** Puts back what a stopped step changed. Returns the paths it restored, or null when nothing was pending. */
-export function recoverPending(dir: string): string[] | null {
+/** Where the next run keeps a file that somebody changed after an install was stopped half-way. */
+export const SAVED_DIR = '.herewide/saved';
+
+/**
+ * Puts back what a stopped step changed: the paths it restored, or null when nothing was pending. A file that is neither as it was nor as
+ * HereWide was writing it holds work done since: a copy of it is kept first (`saved`).
+ */
+export function recoverPending(dir: string): { restored: string[]; saved: string[] } | null {
   const root = resolve(dir);
-  let p: { files?: Array<{ path: string; before: string | null }>; folders?: string[] };
+  let p: { files?: Array<{ path: string; before: string | null; wrote?: string }>; folders?: string[] };
   try { p = JSON.parse(readFileSync(join(root, PENDING_FILE), 'utf8')); } catch { return null; }
-  const restored: string[] = [];
+  const restored: string[] = [], saved: string[] = [];
   for (const f of p.files ?? []) {
     const abs = safeRecordedPath(root, f.path);
     if (abs === null) continue;
+    const now = existsSync(abs) ? readFileSync(abs) : null;
+    if (now && now.length && !(f.before !== null && sameText(now, Buffer.from(f.before, 'base64'))) && sha256(lf(now)) !== f.wrote) {
+      let name = f.path;
+      for (let n = 2; existsSync(join(root, SAVED_DIR, name)); n++) name = `${f.path}.${n}`;
+      const copy = join(root, SAVED_DIR, name);
+      mkdirSync(dirname(copy), { recursive: true });
+      writeFileSync(copy, now);
+      saved.push(`${SAVED_DIR}/${name}`);
+    }
     if (f.before === null) { if (existsSync(abs)) { rmSync(abs); restored.push(f.path); } }
     else { mkdirSync(dirname(abs), { recursive: true }); writeFileSync(abs, Buffer.from(f.before, 'base64')); restored.push(f.path); }
   }
   removeEmptyFolders(root, (p.folders ?? []).filter((x) => typeof x === 'string'), false);
   clearPending(root);
-  return restored;
+  return { restored, saved };
 }

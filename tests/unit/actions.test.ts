@@ -56,7 +56,7 @@ const NIGHT = { cabin: 'loch', night: '2027-06-04' };
 describe('one definition, every way in', () => {
   it('REST: your price and your agent name are asked about, the order is made once and reported', async () => {
     const s = shop();
-    expect(await s.rest('book_cabin', NIGHT, { 'idempotency-key': 'r-1' })).toEqual({ status: 200, body: { status: 'done', reference: 'B-1', result: NIGHT } });
+    expect(await s.rest('book_cabin', NIGHT, { 'idempotency-key': 'r-1' })).toEqual({ status: 200, body: { status: 'done', reference: 'B-1', result: NIGHT, total: { amount_minor: 12000, currency: 'GBP', text: '£120.00' } } });
     expect(s.h.seen.map((x) => x.path)).toEqual(['/v1/agent-actions/decide', '/v1/agent-actions/report']);
     expect(s.h.seen[0]!.body).toMatchObject({ action: 'book', risk: 'purchase', agent: 'ShopBot', protocol: 'rest', amount_minor: 12000, currency: 'GBP', quantity: 1, idempotency_key: expect.stringMatching(/^[\w-]{43}$/), summary: 'loch cabin' });
     expect(JSON.stringify(s.h.seen)).not.toContain('2027-06-04'); // what was asked for never leaves
@@ -117,8 +117,8 @@ describe('never twice, never without an answer', () => {
   it('the same request again gives the first answer; the same id for something else is refused', async () => {
     const s = shop();
     const one = () => s.rest('book_cabin', NIGHT, { 'idempotency-key': 'r-1' });
-    expect((await one()).body).toEqual({ status: 'done', reference: 'B-1', result: NIGHT });
-    expect((await one()).body).toEqual({ status: 'done', reference: 'B-1', result: NIGHT, already_done: true });
+    expect((await one()).body).toEqual({ status: 'done', reference: 'B-1', result: NIGHT, total: { amount_minor: 12000, currency: 'GBP', text: '£120.00' } });
+    expect((await one()).body).toEqual({ status: 'done', reference: 'B-1', result: NIGHT, already_done: true, total: { amount_minor: 12000, currency: 'GBP', text: '£120.00' } });
     expect((await s.rest('book_cabin', { ...NIGHT, cabin: 'glen' }, { 'idempotency-key': 'r-1' })).body).toMatchObject({ status: 'refused', reason: 'idempotency_conflict' });
     expect(s.made).toHaveLength(1);
   });
