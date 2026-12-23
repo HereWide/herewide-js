@@ -1,0 +1,76 @@
+{
+  "name": "herewide",
+  "mcpName": "com.herewide/herewide",
+  "version": "0.2.2",
+  "description": "Put HereWide on your website with one command: npx herewide install. See what each change does to visits, forms, errors and sales. Records every change and removes it exactly.",
+  "keywords": [
+    "herewide",
+    "analytics",
+    "web-analytics",
+    "website",
+    "install",
+    "cli",
+    "consent",
+    "privacy",
+    "mcp",
+    "webmcp",
+    "actions",
+    "agentic-commerce",
+    "sandbox"
+  ],
+  "license": "Apache-2.0",
+  "author": "LotLoop Ltd (trading as HereWide)",
+  "homepage": "https://herewide.com/developers/install",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/HereWide/herewide-js.git"
+  },
+  "bugs": {
+    "url": "https://github.com/HereWide/herewide-js/issues"
+  },
+  "type": "module",
+  "bin": {
+    "herewide": "./dist/main.js"
+  },
+  "exports": {
+    "./actions": {
+      "types": "./dist/actions/index.d.ts",
+      "import": "./dist/actions.js"
+    },
+    "./package.json": "./package.json"
+  },
+  "engines": {
+    "node": ">=22.12.0"
+  },
+  "files": [
+    "dist",
+    "templates",
+    "skills",
+    "README.md",
+    "CHANGELOG.md",
+    "LICENSE"
+  ],
+  "sideEffects": false,
+  "scripts": {
+    "build": "node scripts/build.mjs",
+    "typecheck": "tsc -p tsconfig.json",
+    "test": "vitest run",
+    "docs:cli": "node scripts/cli-reference.mjs",
+    "pack:check": "node scripts/reproducible-pack.mjs",
+    "smoke": "node scripts/smoke.mjs",
+    "prepack": "node scripts/build.mjs"
+  },
+  "devDependencies": {
+    "@modelcontextprotocol/sdk": "1.32.2",
+    "@types/node": "26.6.11",
+    "ajv8": "npm:ajv@8.17.1",
+    "esbuild": "0.28.2",
+    "typescript": "6.0.3",
+    "vitest": "5.1.2",
+    "zod": "4.6.7"
+  },
+  "publishConfig": {
+    "access": "public",
+    "provenance": true
+  }
+}

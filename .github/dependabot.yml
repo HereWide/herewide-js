@@ -1,0 +1,11 @@
+# Actions are pinned to full commit SHAs; this proposes updates to them and to the development dependencies.
+version: 2
+updates:
+  - package-ecosystem: github-actions
+    directory: /
+    schedule:
+      interval: weekly
+  - package-ecosystem: npm
+    directory: /
+    schedule:
+      interval: weekly

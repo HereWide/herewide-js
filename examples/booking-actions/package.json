@@ -1,0 +1,17 @@
+{
+  "name": "booking-actions-example",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "description": "One booking action, offered to a website, an API, MCP clients and browser agents.",
+  "scripts": {
+    "start": "node server.mjs",
+    "start:alone": "node --env-file=alone.env server.mjs"
+  },
+  "engines": {
+    "node": ">=22.13.0"
+  },
+  "dependencies": {
+    "herewide": "^0.2.0"
+  }
+}

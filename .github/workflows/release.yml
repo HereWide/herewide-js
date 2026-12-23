@@ -1,0 +1,59 @@
+# Publishes to npm with trusted publishing (OpenID Connect) and a provenance statement. No npm token exists anywhere.
+#
+# Runs when a tag v<version> is pushed. The job waits in the protected GitHub environment "npm" until a required
+# reviewer approves it. npmjs.com must list exactly this repository, this workflow file name (release.yml) and this
+# environment name (npm) as the package's trusted publisher, or npm refuses the upload.
+#
+# Actions are pinned to full commit SHAs (the tag is in the comment).
+name: Release
+on:
+  push:
+    tags: ['v*']
+permissions: {}
+concurrency:
+  group: release
+  cancel-in-progress: false
+jobs:
+  publish:
+    if: github.repository == 'HereWide/herewide-js'
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    environment:
+      name: npm
+      url: https://www.npmjs.com/package/herewide
+    permissions:
+      contents: read
+      id-token: write # lets this job ask GitHub for the short-lived OIDC identity that npm checks
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: '24'
+          registry-url: 'https://registry.npmjs.org'
+          package-manager-cache: false # never a cache in a release build
+      - name: Check Node, npm and that the tag is the version
+        env:
+          TAG: ${{ github.ref_name }}
+        run: |
+          node -e "
+          const [a, b] = process.versions.node.split('.').map(Number);
+          if (a < 22 || (a === 22 && b < 14)) throw new Error('Node 22.14 or later is needed for trusted publishing');
+          const [ma, mi, pa] = require('child_process').execSync('npm --version').toString().trim().split('.').map(Number);
+          if (ma < 11 || (ma === 11 && (mi < 5 || (mi === 5 && pa < 1)))) throw new Error('npm 11.5.1 or later is needed for trusted publishing');
+          const v = require('./package.json').version;
+          if (process.env.TAG !== 'v' + v) throw new Error('Tag ' + process.env.TAG + ' is not v' + v + ' (package.json)');
+          if (!/^[0-9]+[.][0-9]+[.][0-9]+$/.test(v)) throw new Error('Only plain versions are published from here');
+          console.log('Publishing ' + v);
+          "
+      - run: npm ci --ignore-scripts
+      - run: npm run typecheck
+      - run: npm test
+      - run: npm run build
+      - run: npm run docs:cli -- --check
+      - run: npm run pack:check
+      - run: npm run smoke
+      - name: Checksum of what is published
+        run: cat herewide-*.tgz.sha256 | tee -a "$GITHUB_STEP_SUMMARY"
+      - run: npm publish --provenance --access public

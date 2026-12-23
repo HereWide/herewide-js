@@ -1,0 +1,27 @@
+// actfor:owned customer
+// YOURS TO FILL IN. Generated once by `herewide add`; later runs never change this file.
+import type { CustomerRef } from '@herewide/sdk-server';
+
+/** Whoever owns records in YOUR database (a user id, a customer number). Shape it to your data. */
+export interface Owner {
+  id: string;
+}
+
+/**
+ * FILL IN: turn HereWide's reference for the customer into YOUR own record owner.
+ *   customer.kind 'oidc_subject': the pairwise `sub` from "Continue with HereWide". Find the account keyed by (issuer, sub).
+ *   customer.kind 'sync_ref':     the reference you gave HereWide when you invited them (createSyncInvitation).
+ * Return null when you cannot tell who this is. NEVER match by email or name.
+ * Until you fill this in, every request gets the plain decline (fail closed).
+ */
+export async function resolveOwner(_customer: CustomerRef): Promise<Owner | null> {
+  return null;
+}
+
+/**
+ * FILL IN (optional): called when you changed your data but HereWide refused the outcome (the person stopped sharing
+ * meanwhile). Your change stays (revoking never deletes what you hold); note it so support can see it. Never retried.
+ */
+export async function recordUndelivered(interactionId: string, note: string): Promise<void> {
+  console.warn(`actfor: ${note} (interaction ${interactionId})`);
+}

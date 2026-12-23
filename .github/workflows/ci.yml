@@ -1,0 +1,86 @@
+# Compatibility: every supported Node.js version on Linux, Windows and macOS.
+# Each job type-checks, runs the unit tests, builds, packs twice (the two tarballs must be byte-identical),
+# runs the packed tarball (npx on Linux and macOS; npm install into a temporary folder, then node, on Windows) in three
+# small sites (static HTML, Next.js App Router, Vite) and checks
+# that `remove` puts every file back exactly. A last job checks that the tarball is the same on all three systems.
+#
+# Node 20 is below this package's "engines" (>=22.12.0) and reached end of life on 30 April 2026. It runs so that
+# its state is visible, and may fail without failing the workflow.
+#
+# Actions are pinned to full commit SHAs (the tag is in the comment); .github/dependabot.yml proposes updates.
+name: CI
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  test:
+    name: Node ${{ matrix.node }}, ${{ matrix.os }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
+    continue-on-error: ${{ matrix.node == '20' }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest, macos-latest]
+        node: ['20', '22', '24', 'current']
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: ${{ matrix.node }}
+          package-manager-cache: false
+      - name: Versions
+        run: node --version && npm --version
+      - run: npm ci --ignore-scripts
+      - run: npm run typecheck
+      - run: npm test
+      - run: npm run build
+      - name: Command reference matches --help
+        run: npm run docs:cli -- --check
+      - name: Pack twice and compare
+        run: npm run pack:check
+      - name: Install the tarball into three sites, then remove it
+        run: npm run smoke
+      - name: Record the tarball checksum
+        shell: bash
+        run: |
+          mkdir -p checksum
+          cp herewide-*.tgz.sha256 "checksum/${{ matrix.os }}-node-${{ matrix.node }}.sha256"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: checksum-${{ matrix.os }}-node-${{ matrix.node }}
+          path: checksum/
+          retention-days: 7
+
+  same-everywhere:
+    name: Same tarball on every system
+    needs: test
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: checksum-*
+          path: checksum
+          merge-multiple: true
+      - name: Compare the checksums made with the same Node.js version
+        shell: bash
+        run: |
+          ls checksum
+          status=0
+          for node in 22 24 current; do
+            sums=$(cat checksum/*-node-$node.sha256 2>/dev/null | awk '{print $1}' | sort -u)
+            count=$(ls checksum/*-node-$node.sha256 2>/dev/null | wc -l)
+            echo "Node $node: $count system(s), $(echo "$sums" | grep -c .) distinct checksum(s)"
+            echo "$sums"
+            if [ "$count" -ne 3 ] || [ "$(echo "$sums" | grep -c .)" -ne 1 ]; then status=1; fi
+          done
+          exit $status

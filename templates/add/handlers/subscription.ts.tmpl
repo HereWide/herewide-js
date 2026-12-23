@@ -1,0 +1,83 @@
+// actfor:owned subscription
+// YOURS TO FILL IN. Generated once by `herewide add subscription`; later runs never change this file.
+// The safe steps (owner check, identical decline, accept first, complete) are in lib/actfor/features/subscription.ts.
+import type { SubscriptionReport } from '@herewide/sdk-server';
+import type { Owner } from '../customer';
+
+/** Set to true when all the functions below are filled in. Until then these actions are not offered to customers. */
+export const ready = false;
+
+/** How long a customer may pause for, as "<number> month(s)" (the number is read from the start). */
+export const pauseLengths = ['1 month', '2 months', '3 months'];
+
+export type SubscriptionLifecycle = 'active' | 'paused' | 'cancellation_scheduled' | 'ended';
+export interface SubscriptionRef {
+  reference: string;
+  active: boolean;
+  /** Optional: your lifecycle state. When given it decides, instead of `active`. */
+  status?: SubscriptionLifecycle;
+}
+export interface OwnedSubscription {
+  reference: string;
+  /** True once it is cancelled (or set to end) in your own records. */
+  cancelled: boolean;
+  /** Optional: your lifecycle state. When given it decides, instead of `cancelled`. */
+  status?: SubscriptionLifecycle;
+}
+export interface InvoiceView {
+  reference: string;
+  /** e.g. "2026-12-01" */
+  issuedOn: string;
+  /** e.g. "GBP 5.00" */
+  amount: string;
+  status: string;
+  /** Plain words on where to download it, used when there is no file link (no links are accepted in these words). */
+  download: string;
+  /** Optional: an authorised link to the file (https, on YOUR registered origin: a sign-in client redirect or trusted domain). Then it is a "file". */
+  downloadUrl?: string;
+}
+
+/** FILL IN: this customer's subscription, found through its OWNER (not by a reference they typed). Null if none. */
+export async function findSubscriptionForCustomer(_owner: Owner): Promise<SubscriptionRef | null> {
+  throw new Error('Fill in findSubscriptionForCustomer in lib/actfor/handlers/subscription.ts');
+}
+
+/**
+ * FILL IN: pause it in YOUR billing data, idempotently keyed by interactionId. Return 'not_active' if it is already paused.
+ */
+export async function pauseSubscription(_input: { interactionId: string; subscriptionReference: string; months: number; owner: Owner }): Promise<{ reference: string } | 'not_active'> {
+  throw new Error('Fill in pauseSubscription in lib/actfor/handlers/subscription.ts');
+}
+
+/**
+ * FILL IN: the subscription with this reference, ONLY if it belongs to this owner (look it up by reference AND owner). Null when there
+ * is none or it is someone else's: both get the same answer, so references cannot be probed.
+ */
+export async function findSubscriptionByReference(_reference: string, _owner: Owner): Promise<OwnedSubscription | null> {
+  throw new Error('Fill in findSubscriptionByReference in lib/actfor/handlers/subscription.ts');
+}
+
+/**
+ * FILL IN: cancel it in YOUR billing data, idempotently keyed by interactionId (a retry with the same id must change nothing more and
+ * return the same reference). Return 'already_cancelled' if a different request cancelled it earlier. `effective` is plain words:
+ * when it ends, for example "End of your current period, 1 Jan".
+ */
+export async function cancelSubscription(_input: { interactionId: string; subscriptionReference: string; owner: Owner }): Promise<{ reference: string; effective: string } | 'already_cancelled'> {
+  throw new Error('Fill in cancelSubscription in lib/actfor/handlers/subscription.ts');
+}
+
+/**
+ * FILL IN: your subscriptions to tell HereWide about, each naming the customer by YOUR reference for them (the same kind and ref you
+ * use in resolveOwner: 'oidc_subject' with the pairwise sub, or 'sync_ref'). Prices are in the smallest unit (pence). Include
+ * the renewal date (YYYY-MM-DD) while active; status is active, paused, cancellation_scheduled (with ends_on) or ended. Also report what a
+ * cancel does, so customers see CONFIRMED consequences before they cancel: cancel_effect ('end_of_period' or 'immediate'), access_until
+ * (YYYY-MM-DD) and no_further_charges. Never report one you cannot stand behind: HereWide shows only what you supply. Add cooling_off_ends if you offer one. reminder_days is 1 to 30 (HereWide's default is 7).
+ */
+export async function subscriptionsToReport(): Promise<SubscriptionReport[]> {
+  throw new Error('Fill in subscriptionsToReport in lib/actfor/handlers/subscription.ts');
+}
+
+/** FILL IN: this customer's most recent invoice (of the subscription they picked, when given), found through its OWNER. Null if none. */
+export async function findLatestInvoice(_owner: Owner, _subscriptionReference?: string): Promise<InvoiceView | null> {
+  throw new Error('Fill in findLatestInvoice in lib/actfor/handlers/subscription.ts');
+}

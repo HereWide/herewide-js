@@ -1,0 +1,49 @@
+// actfor:owned returns
+// YOURS TO FILL IN. Generated once by `herewide add returns`; later runs never change this file.
+// The safe steps (owner check, identical decline, accept first, complete) are in lib/actfor/features/returns.ts.
+import type { RecordReport } from '@herewide/sdk-server';
+import type { Owner } from '../customer';
+
+/** Set to true when both functions below are filled in. Until then this action is not offered to customers. */
+export const ready = false;
+
+/** The reasons offered to the customer. Change them to suit your shop. */
+export const returnReasons = ['Damaged', 'Wrong item', 'Changed my mind', 'No longer needed'];
+
+export interface OrderRef {
+  reference: string;
+}
+
+/**
+ * FILL IN: find the order by its reference AND its owner, in ONE query. Return null for "no such order" and
+ * "someone else's order" alike. Never look up by reference alone.
+ */
+export async function findOrderForCustomer(_reference: string, _owner: Owner): Promise<OrderRef | null> {
+  throw new Error('Fill in findOrderForCustomer in lib/actfor/handlers/returns.ts');
+}
+
+/**
+ * FILL IN: record the return in YOUR database. It MUST be idempotent keyed by interactionId (for example a unique column
+ * and "insert ... on conflict (interaction_id) do nothing", then return the existing row). HereWide may deliver twice.
+ */
+export async function recordReturn(_input: { interactionId: string; orderReference: string; reason: string; owner: Owner }): Promise<{ reference: string; nextStep: string }> {
+  throw new Error('Fill in recordReturn in lib/actfor/handlers/returns.ts');
+}
+
+/**
+ * The states of your orders in which a customer may be offered this action: your OWN state keys, exactly as you report them in
+ * recordsToReport. HereWide shows the action on a record only in these states, and never asks the customer for a reference. Empty means every state.
+ */
+export const returnableStates: string[] = [];
+
+/**
+ * FILL IN: your current orders to tell HereWide about, each naming the customer by YOUR reference for them (the same kind and ref you use in
+ * resolveOwner: 'oidc_subject' with the pairwise sub, or 'sync_ref'). Give each a title ("Two kayaks, four hours"), your own state key and label,
+ * key dates (YYYY-MM-DD), an amount in the smallest unit where relevant, your own next-step line and up to 20 items.
+ * Report a return as its own record in its own stage (for example requested, authorised, received, refunded) with the next step for the customer:
+ * a return being authorised is not the goods being received, and neither is the refund.
+ * This is scaffolding: HereWide reports only what you return here.
+ */
+export async function recordsToReport(): Promise<RecordReport[]> {
+  throw new Error('Fill in recordsToReport in lib/actfor/handlers/returns.ts');
+}

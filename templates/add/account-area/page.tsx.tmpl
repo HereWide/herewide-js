@@ -1,0 +1,48 @@
+// actfor:owned account-area
+// Generated once by `herewide add account-area`; restyle it freely, later runs never change this file.
+//
+// `listInteractions` with `customer` returns only this customer's requests to YOUR organisation, newest first (HereWide filters them;
+// another customer's requests never reach this page). It shows the newest 100.
+import type { CustomerRef, Interaction } from '@herewide/sdk-server';
+import { currentCustomer } from '@/lib/actfor/account';
+import { getActForClient } from '@/lib/actfor/client';
+
+// No `dynamic` export (Next 16 cacheComponents rejects it): reading the signed-in customer makes this page dynamic.
+
+const STATES: Record<Interaction['state'], string> = { requested: 'Waiting for us', accepted: 'In progress', completed: 'Done', declined: 'Declined', failed: 'Could not be done', cancelled: 'Withdrawn' };
+
+async function myInteractions(customer: CustomerRef): Promise<Interaction[]> {
+  const page = await getActForClient().listInteractions({ limit: 100, customer });
+  // Belt and braces: keep only this customer's, even if a future API version ignored the filter.
+  return page.items.filter((item) => item.customer.kind === customer.kind && item.customer.ref === customer.ref);
+}
+
+export default async function ActForAccountArea() {
+  const customer = await currentCustomer();
+  if (!customer) return <main><h1>Your requests</h1><p>Sign in to see your requests.</p></main>;
+  const items = await myInteractions(customer);
+  return (
+    <main>
+      <h1>Your requests</h1>
+      {items.length === 0 ? <p data-testid="no-requests">You have not made any requests yet.</p> : null}
+      <ul>
+        {items.map((item) => (
+          <li key={item.id} data-testid="request">
+            <strong>{item.action_key.replace(/_/g, ' ')}</strong>: {STATES[item.state]}
+            {/* provider_confirmed: we said so. customer_reported: the person did. */}
+            {item.state === 'completed' ? <em> ({item.evidence === 'provider_confirmed' ? 'confirmed by us' : 'reported by you'})</em> : null}
+            <br />
+            <small>{new Date(item.updated_at).toUTCString()}</small>
+            {item.result ? (
+              <dl>
+                {Object.entries(item.result).map(([key, value]) => (
+                  <div key={key}><dt>{key.replace(/_/g, ' ')}</dt><dd>{String(value)}</dd></div>
+                ))}
+              </dl>
+            ) : null}
+          </li>
+        ))}
+      </ul>
+    </main>
+  );
+}

@@ -1,0 +1,51 @@
+// actfor:owned booking-change
+// YOURS TO FILL IN. Generated once by `herewide add booking-change`; later runs never change this file.
+// The safe steps (owner check, identical decline, accept first, complete) are in lib/actfor/features/booking-change.ts.
+import type { RecordReport } from '@herewide/sdk-server';
+import type { Owner } from '../customer';
+
+/** Set to true when all the functions below are filled in. Until then this action is not offered to customers. */
+export const ready = false;
+
+/** The new times a customer may pick (at most 20, each plain text). Replace with your own. */
+export const slotOptions = ['Mon 14 Dec 2026, 08:00 to 12:00', 'Mon 14 Dec 2026, 13:00 to 17:00'];
+
+export interface BookingRef {
+  reference: string;
+  /** The booking's current slot, or null. */
+  slot: string | null;
+}
+
+/** FILL IN: find the booking by reference AND owner in ONE query. Null for "no such booking" and "someone else's booking" alike. */
+export async function findBookingForCustomer(_reference: string, _owner: Owner): Promise<BookingRef | null> {
+  throw new Error('Fill in findBookingForCustomer in lib/actfor/handlers/booking-change.ts');
+}
+
+/** FILL IN: is this slot free? Return the reference of the booking holding it, or null when it is free. */
+export async function slotHolder(_slot: string): Promise<string | null> {
+  throw new Error('Fill in slotHolder in lib/actfor/handlers/booking-change.ts');
+}
+
+/**
+ * FILL IN: move the booking in YOUR database, atomically (re-check the slot inside the same transaction) and
+ * idempotently keyed by interactionId. Return 'taken' if someone else got the slot first, 'not_found' if it is gone.
+ */
+export async function changeBookingSlot(_input: { interactionId: string; bookingReference: string; slot: string; owner: Owner }): Promise<{ reference: string } | 'taken' | 'not_found'> {
+  throw new Error('Fill in changeBookingSlot in lib/actfor/handlers/booking-change.ts');
+}
+
+/**
+ * The states of your bookings in which a customer may be offered this action: your OWN state keys, exactly as you report them in
+ * recordsToReport. HereWide shows the action on a record only in these states, and never asks the customer for a reference. Empty means every state.
+ */
+export const changeableStates: string[] = [];
+
+/**
+ * FILL IN: your current bookings to tell HereWide about, each naming the customer by YOUR reference for them (the same kind and ref you use in
+ * resolveOwner: 'oidc_subject' with the pairwise sub, or 'sync_ref'). Give each a title ("Two kayaks, four hours"), your own state key and label,
+ * key dates (YYYY-MM-DD), an amount in the smallest unit where relevant, your own next-step line and up to 20 items.
+ * This is scaffolding: HereWide reports only what you return here.
+ */
+export async function recordsToReport(): Promise<RecordReport[]> {
+  throw new Error('Fill in recordsToReport in lib/actfor/handlers/booking-change.ts');
+}

@@ -1,0 +1,14 @@
+// actfor:owned account-area
+// YOURS TO FILL IN. Generated once by `herewide add account-area`; later runs never change this file.
+import type { CustomerRef } from '@herewide/sdk-server';
+
+/**
+ * FILL IN: who is signed in to YOUR site right now, as HereWide knows them. Read YOUR session, then return
+ *   { kind: 'oidc_subject', ref: <the pairwise sub you stored at sign-in> }   or
+ *   { kind: 'sync_ref',     ref: <the reference you gave HereWide for this customer> }.
+ * Return null when nobody is signed in. Never take this from the URL or a form field.
+ * Until you fill this in the page shows nothing (fail closed).
+ */
+export async function currentCustomer(): Promise<CustomerRef | null> {
+  return null;
+}

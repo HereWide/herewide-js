@@ -1,0 +1,41 @@
+// actfor:owned order-status
+// YOURS TO FILL IN. Generated once by `herewide add order-status`; later runs never change this file.
+// The safe steps (owner check, identical decline, completing) are in lib/actfor/features/order-status.ts. You only read your own data.
+import type { RecordReport } from '@herewide/sdk-server';
+import type { Owner } from '../customer';
+
+/** Set to true when findOrderForCustomer is filled in. Until then this action is not offered to customers. */
+export const ready = false;
+
+export interface OrderView {
+  reference: string;
+  /** Plain words for the customer, e.g. "Being picked", "Ready for collection". */
+  status: string;
+  /** Short plain-text description of the items. */
+  summary: string;
+}
+
+/**
+ * FILL IN: find the order by its reference AND its owner, in ONE query such as
+ *   select ... from orders where reference = $1 and customer_id = $2
+ * Return null for "no such order" and for "someone else's order" alike. Never look up by reference alone.
+ */
+export async function findOrderForCustomer(_reference: string, _owner: Owner): Promise<OrderView | null> {
+  throw new Error('Fill in findOrderForCustomer in lib/actfor/handlers/order-status.ts');
+}
+
+/**
+ * The states of your orders in which a customer may be offered this action: your OWN state keys, exactly as you report them in
+ * recordsToReport. HereWide shows the action on a record only in these states, and never asks the customer for a reference. Empty means every state.
+ */
+export const orderStates: string[] = [];
+
+/**
+ * FILL IN: your current orders to tell HereWide about, each naming the customer by YOUR reference for them (the same kind and ref you use in
+ * resolveOwner: 'oidc_subject' with the pairwise sub, or 'sync_ref'). Give each a title ("Two kayaks, four hours"), your own state key and label,
+ * key dates (YYYY-MM-DD), an amount in the smallest unit where relevant, your own next-step line and up to 20 items.
+ * This is scaffolding: HereWide reports only what you return here.
+ */
+export async function recordsToReport(): Promise<RecordReport[]> {
+  throw new Error('Fill in recordsToReport in lib/actfor/handlers/order-status.ts');
+}

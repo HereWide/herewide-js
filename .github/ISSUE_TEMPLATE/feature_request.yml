@@ -1,0 +1,17 @@
+name: An idea or a site the command does not understand
+description: A framework or host it should recognise, a clearer message, something it should do.
+labels: [enhancement]
+body:
+  - type: textarea
+    id: need
+    attributes:
+      label: What you are trying to do
+      description: The outcome you want, before any particular solution.
+    validations:
+      required: true
+  - type: textarea
+    id: now
+    attributes:
+      label: What happens today
+      description: For a site it does not recognise, the output of `npx herewide install --list` helps.
+      render: text
