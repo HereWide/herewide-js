@@ -1,8 +1,12 @@
-# Publishes to npm with trusted publishing (OpenID Connect) and a provenance statement. No npm token exists anywhere.
+# Stages the package at npm with trusted publishing (OpenID Connect) and a provenance statement. No npm token exists anywhere.
 #
 # Runs when a tag v<version> is pushed. The job waits in the protected GitHub environment "npm" until a required
 # reviewer approves it. npmjs.com must list exactly this repository, this workflow file name (release.yml) and this
 # environment name (npm) as the package's trusted publisher, or npm refuses the upload.
+#
+# This job cannot make a version public. The trusted publisher is allowed `npm stage publish` only: the version waits at npm,
+# where nobody can install it, until a maintainer has compared it with the checksum this job prints and approved it on
+# npmjs.com with a security key (https://docs.npmjs.com/staged-publishing). Rejecting it there removes it.
 #
 # Actions are pinned to full commit SHAs (the tag is in the comment).
 name: Release
@@ -41,7 +45,7 @@ jobs:
           const [a, b] = process.versions.node.split('.').map(Number);
           if (a < 22 || (a === 22 && b < 14)) throw new Error('Node 22.14 or later is needed for trusted publishing');
           const [ma, mi, pa] = require('child_process').execSync('npm --version').toString().trim().split('.').map(Number);
-          if (ma < 11 || (ma === 11 && (mi < 5 || (mi === 5 && pa < 1)))) throw new Error('npm 11.5.1 or later is needed for trusted publishing');
+          if (ma < 11 || (ma === 11 && mi < 15)) throw new Error('npm 11.15.0 or later is needed for staged publishing (this is npm ' + [ma, mi, pa].join('.') + ')');
           const v = require('./package.json').version;
           if (process.env.TAG !== 'v' + v) throw new Error('Tag ' + process.env.TAG + ' is not v' + v + ' (package.json)');
           if (!/^[0-9]+[.][0-9]+[.][0-9]+(-preview[.][0-9]+)?$/.test(v)) throw new Error('Only plain versions (1.2.3) and developer previews (1.2.3-preview.4) are published from here');
@@ -56,6 +60,7 @@ jobs:
       - run: npm run smoke
       - name: Checksum of what is published
         run: cat herewide-*.tgz.sha256 | tee -a "$GITHUB_STEP_SUMMARY"
-      # Published under `next`: nobody gets it with a plain `npm install herewide` until a maintainer has checked it against the live service and moved
-      # `latest` by hand, with two-factor authentication: npm dist-tag add herewide@<version> latest
-      - run: npm publish --provenance --access public --tag next
+      # Staged, not published: it becomes public when a maintainer approves it on npmjs.com (Staged Packages) with two-factor authentication. Then it is
+      # under `next`: nobody gets it with a plain `npm install herewide` until a maintainer has checked it against the live service and moved `latest`
+      # by hand, again with two-factor authentication: npm dist-tag add herewide@<version> latest
+      - run: npm stage publish --provenance --access public --tag next

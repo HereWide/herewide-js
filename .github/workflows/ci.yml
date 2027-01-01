@@ -50,6 +50,11 @@ jobs:
         run: npm run pack:check
       - name: Install the tarball into three sites, then remove it
         run: npm run smoke
+      # What the release job runs, without sending anything: this npm knows the command and its flags, and says what it would stage (the shasum
+      # and integrity that npmjs.com shows a maintainer before they approve). Once, on the system and the Node.js the release job uses.
+      - name: Staged publish, dry run (nothing is sent)
+        if: matrix.os == 'ubuntu-latest' && matrix.node == '24'
+        run: npm stage publish --dry-run --provenance=false --access public --tag next
       - name: Record the tarball checksum
         shell: bash
         run: |
