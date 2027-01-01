@@ -1,4 +1,5 @@
-import { existsSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { existsSync, readdirSync, rmSync, statSync } from 'node:fs';
+import { readFileSync, writeFileSync } from './your-bytes';
 import { spawnSync } from 'node:child_process';
 import { join, relative, resolve } from 'node:path';
 import { sha256 } from './manifest';

@@ -1,5 +1,7 @@
-import { existsSync, readFileSync, readdirSync, statSync } from 'node:fs';
+import { existsSync, readdirSync, statSync } from 'node:fs';
+import { readFileSync } from './your-bytes';
 import { join, resolve } from 'node:path';
+import { detectSite, rootGenerator } from './architecture';
 
 /**
  * What a project is built with and what it already uses, read from files only (package.json, config files, entry files). Nothing is
@@ -83,7 +85,15 @@ export function detectProject(dir: string): Detection {
   for (const p of ['index.html', 'public/index.html', 'src/app.html', 'next.config.js', 'next.config.mjs', 'next.config.ts', 'app/layout.tsx', 'src/app/layout.tsx', 'pages/_document.tsx']) {
     try { html += readFileSync(resolve(root, p), 'utf8').slice(0, 50_000); } catch { /* absent */ }
   }
-  const fw = FRAMEWORKS.find((x) => x.test(deps, f)) ?? null;
+  let fw: Framework | null = FRAMEWORKS.find((x) => x.test(deps, f)) ?? null;
+  // An index.html beside a site generator is often what its last build wrote, so it does not make this a site of plain HTML files.
+  if (!fw || fw.id === 'html') {
+    const { site, stop } = detectSite(root);
+    const generator = rootGenerator(root);
+    if (stop?.generator) fw = { id: stop.generator.id, name: stop.generator.name, support: 'manual', note: `Add the website line in ${stop.generator.file} (herewide install prints it).` };
+    else if (generator && site) fw = { id: generator, name: site.name, support: 'file-tested', note: `Website script before </head> in ${site.files.join(', ')}.` };
+    else if (stop) fw = null;
+  }
   const files = (() => { try { return readdirSync(root); } catch { return []; } })();
   const packageManager = files.includes('pnpm-lock.yaml') ? 'pnpm' : files.includes('yarn.lock') ? 'yarn' : files.includes('bun.lockb') || files.includes('bun.lock') ? 'bun' : files.includes('package-lock.json') ? 'npm' : deps.size ? 'npm' : null;
   return {

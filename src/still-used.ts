@@ -1,4 +1,6 @@
-import { readdirSync, readFileSync, statSync } from 'node:fs';
+import { spawnSync } from 'node:child_process';
+import { existsSync, readdirSync, statSync } from 'node:fs';
+import { readFileSync } from './your-bytes';
 import { join, posix } from 'node:path';
 
 /**
@@ -43,7 +45,7 @@ const ALIAS_ROOT = /^(?:@|~|~~|@@|#|\$|src|app)$/;
 
 interface Target { stem: string; segments: string[]; python: string | null; auto: string[]; mention: RegExp }
 
-function target(path: string, source: string): Target {
+export function target(path: string, source: string): Target {
   const stem = path.replace(EXT, '');
   // Nuxt gives everything server/utils exports to every server file, with no import line.
   const auto = /(?:^|\/)server\/utils\/[^/]+$/.test(path) ? [...source.matchAll(/^export\s+(?:async\s+)?(?:const|let|function|class)\s+(\w+)/gm)].map((m) => m[1]!) : [];
@@ -52,7 +54,7 @@ function target(path: string, source: string): Target {
   return { stem, segments: stem.split('/'), python: path.endsWith('.py') ? stem.split('/').pop()! : null, auto, mention: new RegExp(`(?:^|[^\\w-])${named.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}(?![\\w-])`) };
 }
 
-function usesOf(t: Target, file: string, text: string): string[] {
+export function usesOf(t: Target, file: string, text: string): string[] {
   const base = t.segments.at(-1)!;
   if (!text.includes(base) && !t.auto.some((n) => text.includes(n))) return [];
   const python = file.endsWith('.py'), settings = SETTINGS.test(file), server = /(?:^|\/)server\//.test(file);
@@ -78,7 +80,29 @@ function pointsAt(t: Target, file: string, spec: string): boolean {
   return t.segments.length > 1 && parts.at(-2)!.replace(/^[@~$#]+/, '') === t.segments.at(-2);
 }
 
-function filesOf(root: string): string[] {
+/** What a tool keeps for itself, and files that need nothing: pictures and the like, words for people, locks and lists of what to leave out. */
+const TOOLS = /^(?:node_modules|__pycache__|\.(?:git|hg|svn|next|nuxt|output|svelte-kit|astro|vercel|netlify|turbo|cache|parcel-cache|herewide|venv|yarn|pnpm-store|idea|claude|agents|cursor))$/;
+const NEEDS_NOTHING = /\.(?:png|jpe?g|gif|webp|avif|ico|svg|woff2?|ttf|otf|eot|mp[34]|webm|mov|wav|pdf|zip|gz|tgz|br|wasm|node|exe|dll|db|sqlite3?|herewide\.tmp|map|log|lock|mdc?|txt|patch|diff)$|^(?:package-lock\.json|pnpm-lock\.yaml|npm-shrinkwrap\.json|bun\.lockb?|\.\w+ignore|\.env(?!\.\w*(?:example|sample)).*|LICENSE|CHANGELOG)$/i;
+/** Whether a folder holds what a build wrote: it has such a name, stands beside a package.json, and Git leaves it out or TypeScript writes there. One like it among your sources is your own. */
+function builtHere(root: string, rel: string): boolean {
+  const [, above, name] = /^(.*?)([^/]+)$/.exec(rel)!; if (!/^(?:dist|build|out|coverage)$/.test(name!) || (above && !existsSync(join(root, above, 'package.json')))) return false;
+  if (spawnSync('git', ['check-ignore', '-q', rel], { cwd: root, windowsHide: true }).status === 0) return true;
+  return new RegExp(String.raw`^\s*/?${name}/?\s*$`, 'm').test(read(join(root, above!, '.gitignore')) ?? '') || new RegExp(String.raw`"outDir"\s*:\s*"(?:\./)?${name}/?"`).test(read(join(root, above!, 'tsconfig.json')) ?? '');
+}
+/** Every file of the project's own that could need something, whatever its kind: scripts, workflows and settings too. */
+export function everyFile(root: string): Array<{ file: string; text: string }> {
+  const found: Array<{ file: string; text: string }> = [];
+  const go = (rel: string, depth: number): void => {
+    let entries: import('node:fs').Dirent[] = []; try { entries = readdirSync(join(root, rel), { withFileTypes: true }); } catch { return; }
+    for (const e of entries) {
+      const at = rel ? `${rel}/${e.name}` : e.name;
+      if (e.isDirectory()) { if (depth < 24 && !TOOLS.test(e.name) && !builtHere(root, at)) go(at, depth + 1); continue; }
+      const text = e.isFile() && !NEEDS_NOTHING.test(e.name) ? read(join(root, at)) : null; if (text && !text.slice(0, 1000).includes('\0')) found.push({ file: at, text });
+    }
+  };
+  go('', 0); return found;
+}
+export function filesOf(root: string): string[] {
   const files: string[] = [];
   const walk = (dir: string, rel: string, depth: number): void => {
     let entries: import('node:fs').Dirent[] = [];
@@ -92,7 +116,7 @@ function filesOf(root: string): string[] {
   return files;
 }
 
-const read = (path: string): string | null => { try { return statSync(path).size > 2_000_000 ? null : readFileSync(path, 'utf8'); } catch { return null; } };
+export const read = (path: string): string | null => { try { return statSync(path).size > 2_000_000 ? null : readFileSync(path, 'utf8'); } catch { return null; } };
 
 /** The lines printed under a file that stays because the project uses it. */
 export const usedLines = (path: string, uses: string[], indent = '  '): string[] => [`${indent}kept ${path}: your code uses it, and would stop working without it`, ...uses.slice(0, 5).map((u) => `${indent}    ${u}`), ...(uses.length > 5 ? [`${indent}    and ${uses.length - 5} more`] : [])];

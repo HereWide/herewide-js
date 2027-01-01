@@ -6,12 +6,16 @@
  * The answer is careful in one direction. Finding a sign-in check keeps a route from being offered to everybody; so does code that could not be found
  * where the site has sign-in in front. Nothing found here ever makes a route more open than its own text says.
  */
-import { readFileSync, statSync } from 'node:fs';
+import { statSync } from 'node:fs';
+import { readFileSync } from './your-bytes';
 import { builtinModules } from 'node:module';
 import { join, posix } from 'node:path';
+import { asYours } from './own-lines';
 
 /** Reads who is asking: a session, the visitor's cookies, or the credential a request came with. An outgoing call's own Authorization header is not that. */
 const ASKS_WHO = new RegExp([
+  // HereWide's own line for the customer, or the one an assistant acts for (docs/customers-assistants.md, "In your own code"): it may be all that a page or handler asks.
+  String.raw`\bwebsite\s*\.\s*(?:user|act)\s*\(`,
   String.raw`\blocals\.(?:user|session|auth)\b`,
   String.raw`\b(?:getServerSession|getSession|getUser|getUserSession|requireUserSession|currentUser|requireUser|requireAuth|requireSession|requireLogin|requireAdmin|verifyToken|verifyJwt|verifyIdToken|getToken|getAuth|withAuth|withApiAuthRequired|withPageAuthRequired|authenticate|isAuthenticated|ensureAuthenticated|ensureLoggedIn|isLoggedIn|loginRequired|authMiddleware|authGuard|clerkMiddleware|bearerAuth|basicAuth)\b`,
   String.raw`\bjwt\.verify|\bjwtVerify\b|\bauth\(\)|\bauth\.protect\b|\bcookies\(\)|\.auth\.getUser\b|\bsession\.user\b`,
@@ -25,6 +29,8 @@ const COOKIES = /\bcookies\b/i;
 const SIGN_IN_WORDS = /\b(?:401|403)\b|log-?in|sign-?in|auth|session|token|passw/i;
 /** A response that is not the page asked for. In front of every route, that is how somebody is turned away. */
 const TURNS_AWAY = /\bredirect\b|\brewrite\s*\(|\bnew\s+(?:Next)?Response\b|\bResponse\s*\.\s*(?:json|error)\b|\b(?:notFound|unauthorized|forbidden)\s*\(|\brequest\s*\.\s*headers\s*\.\s*(?:set|append)\b|\bnew\s+Headers\b/;
+/** A visitor who is not signed in is sent to the sign-in page, or told that they may not. */
+const SENDS_TO_SIGN_IN = /\bredirect\w*\s*\(\s*(?:\d+\s*,\s*)?[^)]{0,80}?(?:log-?in|sign-?in|\/auth\b)|\b(?:unauthorized|forbidden)\s*\(\s*\)|\bredirectToSignIn\b|\bauth\.protect\b/i;
 /** Packages that answer nobody by themselves: what is imported from them cannot turn a visitor away without the site's own code saying so. */
 const PASSIVE = /^(?:next\/(?:server|headers)|@supabase\/(?:ssr|supabase-js)|server-only)$/;
 
@@ -113,7 +119,7 @@ export function reader(root: string, dependencies: Record<string, string>, files
     try {
       const abs = join(root, file);
       if (statSync(abs).size <= 400_000) {
-        const text = bare(readFileSync(abs, 'utf8'));
+        const text = bare(asYours(readFileSync(abs, 'utf8')));
         s = { imports: new Map(), parts: new Map(), stars: [], fallback: null };
         for (const m of text.matchAll(/\bimport\s+(?!type\b)([^'"();]*?)\s*\bfrom\s*['"]([^'"]+)['"]/g)) {
           const [names, from] = [m[1]!, m[2]!];
@@ -201,6 +207,17 @@ export function reader(root: string, dependencies: Record<string, string>, files
   }
 
   return {
+    /** A file and everything of the project's own that it uses, as one text. */
+    everything(file: string): string { try { return reach(file, asYours(readFileSync(join(root, file), 'utf8'))).text.join('\n'); } catch { return ''; } },
+    /** Does this code, or anything of the project's own that it uses, say this? */
+    says(file: string, text: string, what: RegExp): boolean { return reach(file, text, (t) => what.test(t)).text.some((t) => what.test(t)); },
+    /** The project's own file that an import in `from` names, or null. */
+    fileOf(spec: string, from: string): string | null { const f = find(spec, from); return f === 'package' ? null : f; },
+    /** Does this code, or anything of the project's own that it uses, send away a visitor who is not signed in (to a sign-in page, or with a refusal)? */
+    needsSignIn(file: string, text: string): boolean {
+      const r = reach(file, text);
+      return r.text.some((t) => SENDS_TO_SIGN_IN.test(t)) && r.text.some((t) => ASKS_WHO.test(t));
+    },
     /** Does this code, or anything of the project's own that it uses, read who is asking? `unread`: some of it could not be found. */
     asksWho(file: string, text: string): { asks: boolean; unread: boolean } {
       const r = reach(file, text, (t) => ASKS_WHO.test(t));
@@ -212,7 +229,7 @@ export function reader(root: string, dependencies: Record<string, string>, files
      */
     inFront(file: string): 'none' | 'refresh' | 'gate' {
       let text: string;
-      try { text = readFileSync(join(root, file), 'utf8'); } catch { return 'gate'; }
+      try { text = asYours(readFileSync(join(root, file), 'utf8')); } catch { return 'gate'; }
       const r = reach(file, text);
       const asks = r.text.some((t) => ASKS_WHO.test(t.replace(/\bcookies\b/gi, ''))) || (r.text.some((t) => COOKIES.test(t)) && r.text.some((t) => SIGN_IN_WORDS.test(t)));
       if (r.unread) return 'gate';

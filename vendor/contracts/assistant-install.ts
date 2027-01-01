@@ -6,6 +6,9 @@
  *   agentsBlock()     the marked block in AGENTS.md (Codex and others) and GEMINI.md (Gemini CLI)
  *   cursorRule()      .cursor/rules/herewide.mdc (Cursor)
  *   genericPrompt()   the copy-paste prompt on /developers/install and in /llms.txt, for any other assistant
+ *   actionsGuide()    the first section of /llms.txt
+ *   packageAgentsMd() skills/herewide/AGENTS.md in the npm package
+ *   repoAgentsMd()    AGENTS.md of the public repository
  *
  * The products and their one-line benefits are INSTALL_PRODUCTS, also read by `herewide install` (products.ts of the command).
  * Commands written here are checked against the real command-line tool by a unit test.
@@ -17,17 +20,103 @@ export const INSTALL_PRODUCTS = [
   { id: 'errors', name: 'Error monitoring', benefit: 'Hear about browser and server errors, tied to the version that caused them.', byDefault: false, needsKey: true, requires: [] as string[] },
   { id: 'commerce', name: 'Commerce for AI agents (UCP/ACP connect)', benefit: 'Let AI shopping assistants find and buy from your shop, in the sandbox until it is provider-tested.', byDefault: false, needsKey: false, requires: [] as string[] },
   { id: 'mcp', name: 'MCP and WebMCP measurement', benefit: 'See which tools AI agents call on your MCP server or web pages, and whether the calls succeed.', byDefault: false, needsKey: true, requires: [] as string[] },
+  { id: 'assistants', name: 'AI assistants for your customers', benefit: 'Let a customer\'s own AI assistant use your website for them, on the sign-in you have, only where they allow it and within their limits.', byDefault: false, needsKey: false, requires: [] as string[] },
 ] as const;
 
 export const SUPPORTED_SITES = 'Next.js (App Router and Pages Router), Vite (React, Vue, Svelte or plain), Astro, React Router and Remix, Nuxt, SvelteKit, static HTML, PHP and other server-side templates, WordPress (run it in the WordPress folder) and Shopify themes (run it in a theme folder from `shopify theme pull`)';
 
 const PLACEHOLDER = '<HereWide address>';
 
+/** The first version with `install --products assistants`. A preview: npm's `latest` was 0.2.0 when this was written. */
+export const ASSISTANTS_SINCE = '0.3.0-preview.1';
+
+/** The first version with the `herewide actions` commands. 0.2.0 has the `herewide/actions` library and none of them (CHANGELOG, 0.2.2). */
+export const ACTIONS_COMMAND_SINCE = '0.2.2';
+
+/**
+ * How to run a command that npm's `latest` (0.2.0) does not have, in a project that has not installed herewide yet: by the preview's tag.
+ * The website's own address (before publication) needs no tag.
+ */
+const beforeInstall = (cmd: string): string => (cmd === 'npx herewide' ? 'npx herewide@next' : cmd);
+
+/** Which of the three a request means, with the first command of each: none of them writes anything. */
+export function whichRoute(cmd: string = 'npx herewide'): string {
+  const first = beforeInstall(cmd);
+  const tag = first === cmd ? '' : ' `herewide@next` is a developer preview: it may not be on npm yet, and it is not yet for a website that takes real orders. If npm does not have it, tell the person and stop.';
+  return `| What the person asks for | First command (writes nothing) | Needs |
+|---|---|---|
+| "Let my customers' assistants book on my site": customers sign in, and their own assistant (Claude, ChatGPT, Codex and others) acts on their account | \`${first} install --products assistants --dry-run\` | herewide ${ASSISTANTS_SINCE} or later |
+| "Make my website work with AI agents": anybody's agent looks up, asks or books, with no customer account | \`${first} actions init --dry-run\` | herewide ${ACTIONS_COMMAND_SINCE} or later (not 0.2.0) |
+| "Show me what each change does": visits, results and speed | \`${cmd} install --list\` | a HereWide account |
+
+The first two are free and need no account.${tag} Do only what the person asked for. If it is not clear which, ask.`;
+}
+
+/**
+ * The customers' own assistants route, start to finish. `install` is what `npm install` is given, only after the person's yes: the preview by
+ * its tag, because plain `herewide` is 0.2.0 and has none of this; before publication, the website's own file.
+ */
+export function customersAssistants(cmd: string = 'npx herewide', install: string = 'herewide@next'): string {
+  const first = beforeInstall(cmd);
+  const from = install.startsWith('herewide@')
+    ? 'That is a developer preview, and it may not be on npm yet: the normal version there (`npm install herewide`) is 0.2.0, which does not have it.'
+    : 'That is a developer preview: the command below comes from HereWide\'s own website and has it.';
+  return `Needs herewide ${ASSISTANTS_SINCE} or later. ${from} Not yet for a website that takes real orders. Tested with OpenAI's Codex on test websites; not yet tried with the Claude or ChatGPT apps.
+
+It works where your site's own server code is JavaScript or TypeScript and the server checks who is signed in. The installer connects Next.js (App Router) and Express by itself; on another server, such as Koa, Fastify, Hono or NestJS, it writes nothing and names the chapter of the package's framework guide with the lines to add by hand. Some sign-ins need Next.js 16. The installer cannot connect Clerk, Auth0, WorkOS, Kinde or server-side Firebase by itself: it says so, and points to the few lines you add, in the package's framework guide (not tried with a real project of theirs). A sign-in only the browser knows cannot be connected. An assistant that registered itself can look and change what the customer allowed; it cannot buy, which needs an assistant with a key of its own.
+
+1. Look first: \`${first} install --products assistants --dry-run\`. It names the sign-in it found, the areas of the site that belong to a signed-in customer and every file it would change. It writes nothing. If it fails, or does not know \`assistants\`, tell the person and stop. Do not write sign-in or OAuth code by hand in its place. Where it says "not yet", show the person what it prints under "What you can do now" and follow that with their agreement.
+2. Show the person the areas in plain words (which only look, which change something, which cost money) and ask which an assistant may use. Never choose for them, and never pass \`all\` unless they said all. An area that costs money or looks sensitive stays closed until they have done what the command asks.
+3. \`${first} install --products assistants --offer <the areas they chose> --dry-run\`. Show the changes; with \`--verbose\` it prints every line as a patch.
+4. On their yes, \`npm install ${install}\`, then \`${cmd} install --products assistants --offer <the areas they chose>\`. Then do what it lists under "For you to add", and put its questions to the person. It puts a signing key with the site's other secrets: never print, read out or commit it.
+5. Start the site, then \`${cmd} actions check\` and \`${cmd} actions try <the site's address on this computer>/api/actions\`.
+6. Only a person can show that it works: run \`${cmd} actions try <the same address> --customer\`, give them the address it prints, and wait while they sign in to their own website as a test customer and press Allow. Never sign in or press Allow for them, and never ask for a password. Say "seen working" only when \`try\` says so.
+7. Tell the person: what a customer can now let an assistant do, as far as \`try\` showed it; that this preview is not yet for a website that takes real orders; that customers see and stop their assistants at \`/api/actions/oauth/permissions\`; that it goes live with their next deployment and the server settings the command named, provided \`herewide.actions.json\` is deployed with the build (without it, or without a setting, assistants are off, the website works as before, and the server's log says why); and that \`${cmd} remove --products assistants\` takes it out.`;
+}
+
+/** `herewide status` and the answers as data: the same words for every form. `cmd` has it once the preview is installed, or comes from the website. */
+export function whereItStands(cmd: string = 'npx herewide'): string {
+  const first = beforeInstall(cmd);
+  return `At any time, \`${cmd} status\` (herewide ${ASSISTANTS_SINCE} or later${first === cmd ? '' : `; \`${first} status\` where the package is not installed`}) says where it stands and changes nothing. For each thing installed: installed, configured, reachable, seen working, each "yes", "no" or "not checked". "Not checked" is not yes: say it as it is. Exit code 0 means that nothing is left to do now, not four times yes.
+
+- Do what the last line says, \`Next: …\`. Where it says "a person must do this", ask the person and wait. The same line ends \`doctor\`, \`remove\`, \`actions check\`, \`actions try\` and \`actions remove\`.
+- \`--json\` gives one JSON object and the same exit code, with \`status\`, \`actions check\`, \`actions try\` and \`install --products assistants\` only. Read \`ok\`, \`next\` (commands, in order), \`nextWhy\`, \`nextNeedsPerson\` and, after a failure, \`error\`.`;
+}
+
 /** The body every assistant follows. Plain Markdown; `origin` is the HereWide web address, or a placeholder in packaged files. */
 export function assistantInstructions(origin: string = PLACEHOLDER): string {
   return `# Install HereWide on a website
 
-HereWide shows what each change to a website does to the business: visits, results and speed, compared version by version. One command installs it, one command checks it and one command takes it out again exactly.
+HereWide lets AI assistants use what a website already does, under the business's rules, and shows what each change to the website does to the business. One command installs, one checks and one takes it out again.
+
+## Which does the person want?
+
+${whichRoute()}
+
+## Customers' own assistants
+
+${customersAssistants()}
+
+## Agents with no customer signed in
+
+Looking something up, or booking, buying and cancelling, offered to any agent: use HereWide Actions (\`herewide/actions\`, in herewide 0.2.0 or later; the \`herewide actions\` commands are newer, ${ACTIONS_COMMAND_SINCE}) instead of writing a REST route, an MCP server and WebMCP tools apart. One definition makes all three, and the owner's rules (ask first above an amount, limits, an agent kept out) are applied before anything happens. Let the installer find what the app already does; do not write integration code by hand first.
+
+1. Look first: \`npx herewide@next actions init --dry-run\` (add \`--from openapi.json\` when the app has an OpenAPI description). It lists what it found, what it would offer straight away (reads that anybody may already call) and what needs the owner's decision, with the reason. Show the person that list. It does not read the routes of NestJS, React Router or Remix yet: it says so, writes nothing and names the way that works, which is an OpenAPI description or actions defined in code. When the app is not JavaScript (Python, PHP, Ruby, .NET, Java, Go), start it and use the address of its OpenAPI description: \`npx herewide@next actions init --from http://localhost:8000/openapi.json\`, then \`npx herewide@next actions serve\` instead of writing a route.
+2. Finding an operation is not permission to offer it. An operation the app protects (its OpenAPI \`security\`, sign-in middleware, a route that reads who is signed in) is offered to nobody until the owner decides. Never give one an access, and never set \`exposeProtected\`, without the owner saying so for that operation: it lets callers use what the app protects. Offer reads about one person to \`signed-in\` only, with \`headers\` as a function that sends that person's own credential, never one key for everybody.
+3. Then, on their yes, \`npm install herewide@next\` in a JavaScript project and \`npx herewide actions init\` (without the package, \`npx herewide@next actions init\`; it writes \`herewide.actions.json\`, one actions file and one route, and records them so \`npx herewide actions remove\` takes out exactly these), the owner's decisions in \`herewide.actions.json\`, and \`npx herewide actions check\` until it reports no problem. A later \`init\` adds new operations offered to nobody, with a \`review\` note: never clear a note without the owner's decision.
+4. For actions you write yourself: put the existing function behind \`run\`; do not write the business logic again. Work the price out in \`terms\`, on the server; never take an amount from the request. Pass \`idempotencyKey\` to the payment provider. Throw \`NotDone\` only when it is certain that nothing happened; let every other error through.
+5. Confirmed results: give an action \`outcome\` (an order, booking or enquiry is counted once the server confirms it), or call \`reportOutcome\` from the server where the business confirms it outside an action. Never send form contents.
+6. The API key (scope \`activity.write\`) is set by the owner in the environment. Never in a page, never in chat.
+7. Verify before saying it works: start the app, then \`npx herewide actions try <the actions address>\`. Say "agents can use it" only for what \`try\` shows working, and say plainly what it shows as not connected (no API key, rules not reached): those parts are not working yet.
+8. Say to the owner that the rules are theirs to set, under AI Commerce, AI agent rules. Until they set any, agents HereWide cannot verify may look, and anything else waits for the owner's approval.
+
+Guide: https://herewide.com/developers/actions
+
+## Where it stands, and what is next
+
+${whereItStands()}
+
+# Measurement
 
 ## What can be installed
 
@@ -43,7 +132,7 @@ Supported sites: ${SUPPORTED_SITES}.
 npx herewide install --list
 \`\`\`
 
-It names the site's architecture, how well that architecture is tested (run-tested, file-tested or instructions only) and what each product would change. Tell the person in one or two sentences, and ask which products they want if they have not said.
+It names the site's architecture, how well that architecture is tested (run-tested, file-tested or instructions only) and what each product would change. Tell the person in one or two sentences, and ask which products they want if they have not said. A folder that holds several projects is not changed: the command lists the websites it found, each with its own command (\`--dir <folder>\`). Ask which one.
 
 ## 2. Get what you need from the owner, never a secret
 
@@ -69,21 +158,6 @@ Show the person the dry run's list of changes, and run the second command only a
 - A Content-Security-Policy that would block HereWide is named, not changed. Ask the owner. When they agree, run the same command with \`--allow-csp\`: it adds one address to \`script-src\` and \`connect-src\`, and \`herewide remove\` takes it out again. Never loosen a policy in any other way.
 - Tell the owner to name HereWide in the site's privacy notice before real visitors are measured.
 
-## When the person wants AI agents to do things on their site
-
-Booking, buying, cancelling or looking something up, offered to agents: use HereWide Actions (\`herewide/actions\`, herewide 0.2.0 or later) instead of writing a REST route, an MCP server and WebMCP tools apart. One definition makes all three, and the owner's rules (ask first above an amount, limits, an agent kept out) are applied before anything happens. Let the installer find what the app already does; do not write integration code by hand first.
-
-1. Look first: \`npx herewide actions init --dry-run\` (add \`--from openapi.json\` when the app has an OpenAPI description). It lists what it found, what it would offer straight away (reads that anybody may already call) and what needs the owner's decision, with the reason. Show the person that list. When the app is not JavaScript (Python, PHP, Ruby, .NET, Java, Go), start it and use the address of its OpenAPI description: \`npx herewide actions init --from http://localhost:8000/openapi.json\`, then \`npx herewide actions serve\` instead of writing a route.
-2. Finding an operation is not permission to offer it. An operation the app protects (its OpenAPI \`security\`, sign-in middleware, a route that reads who is signed in) is offered to nobody until the owner decides. Never give one an access, and never set \`exposeProtected\`, without the owner saying so for that operation: it lets callers use what the app protects. Offer reads about one person to \`signed-in\` only, with \`headers\` as a function that sends that person's own credential, never one key for everybody.
-3. Then \`npx herewide actions init\` (it writes \`herewide.actions.json\`, one actions file and one route, and records them so \`npx herewide actions remove\` takes out exactly these), the owner's decisions in \`herewide.actions.json\`, and \`npx herewide actions check\` until it reports no problem. A later \`init\` adds new operations offered to nobody, with a \`review\` note: never clear a note without the owner's decision.
-4. For actions you write yourself: put the existing function behind \`run\`; do not write the business logic again. Work the price out in \`terms\`, on the server; never take an amount from the request. Pass \`idempotencyKey\` to the payment provider. Throw \`NotDone\` only when it is certain that nothing happened; let every other error through.
-5. Confirmed results: give an action \`outcome\` (an order, booking or enquiry is counted once the server confirms it), or call \`reportOutcome\` from the server where the business confirms it outside an action. Never send form contents.
-6. The API key (scope \`activity.write\`) is set by the owner in the environment. Never in a page, never in chat.
-7. Verify before saying it works: start the app, then \`npx herewide actions try <the actions address>\`. Say "agents can use it" only for what \`try\` shows working, and say plainly what it shows as not connected (no API key, rules not reached): those parts are not working yet.
-8. Say to the owner that the rules are theirs to set, under AI Commerce, AI agent rules. Until they set any, agents HereWide cannot verify may look, and anything else waits for the owner's approval.
-
-Guide: https://herewide.com/developers/actions
-
 ## 5. Verify before saying it works
 
 \`\`\`
@@ -93,7 +167,7 @@ npx herewide doctor --site-url https://their-site.example
 Fix every FAIL line. The commonest is the site's domain missing from the project: the owner adds it under Settings. To see that a visit arrives, open a page of the site, then the website's Install page in HereWide: it says "Your website is connected" by itself, and no key is needed. Where a command must prove it (a server or CI), the owner sets \`HEREWIDE_API_KEY\` (a server key for this project, from the Developers page) in their own terminal or environment, never in chat, and then:
 
 \`\`\`
-npx herewide doctor --wait
+npx herewide doctor --project-key pk_… --wait
 \`\`\`
 
 Run the site's own build and tests as well. Where you can open the site in a browser, check four things and say which you could not check: no visit is sent to HereWide before the visitor has agreed (with \`data-consent="external"\` the script and its settings are fetched, nothing more; a site that must not even fetch those adds the line only after a yes, with \`data-consent="granted"\`); a visit is counted after they agree; nothing more is sent after they refuse or change their mind; a private page sends nothing.
@@ -135,7 +209,7 @@ More: ${origin}/llms.txt
 export function skillMarkdown(origin: string = PLACEHOLDER): string {
   return `---
 name: herewide
-description: Install, check and remove HereWide (website measurement and version comparison, forms, error monitoring, commerce for AI agents, MCP and WebMCP measurement) on any website. Also offers what the business already does (booking, buying, looking something up) to AI agents over REST, MCP and WebMCP with HereWide Actions, safely. Use when the person asks to install or add HereWide, to make their website or app work with AI agents, to check why it shows no data, or to take it out.
+description: Lets AI assistants use an existing website or app, safely. Customers' own assistants (Claude, ChatGPT, Codex) book and change things on the sign-in the site has; any agent looks up, books or buys over REST, MCP and WebMCP with HereWide Actions. Also installs, checks and removes HereWide website measurement, forms and error monitoring. Use when the person asks to let assistants or AI agents book, order or use their site, to add HereWide, to check why it shows no data, or to take it out.
 ---
 
 ${assistantInstructions(origin)}`;
@@ -144,7 +218,7 @@ ${assistantInstructions(origin)}`;
 /** Cursor: .cursor/rules/herewide.mdc. Attached when the request mentions HereWide (agent-requested rule). */
 export function cursorRule(origin: string = PLACEHOLDER): string {
   return `---
-description: Install, check or remove HereWide on this website (measurement, forms, errors, commerce for AI agents, MCP). Use when the user asks to install HereWide or why it shows no data.
+description: Let AI assistants and agents use this website (customers' own assistants book and change things on their account, or any agent over REST and MCP), or install, check or remove HereWide measurement. Use when the user asks to make the site work with AI, to let assistants book or buy on it, to install HereWide, or why it shows no data.
 globs:
 alwaysApply: false
 ---
@@ -157,7 +231,12 @@ export function agentsBlock(): string {
   return `<!-- herewide:start -->
 ## HereWide
 
-To install HereWide on this website: \`npx herewide install --list\` (changes nothing), then \`npx herewide install --project-key pk_… --products measurement --dry-run\`, show the changes, and on the person's yes run it without \`--dry-run\`. Products: ${INSTALL_PRODUCTS.map((p) => `\`${p.id}\``).join(', ')}. The project key is public; never ask for an API key or other secret in chat (the owner sets \`HEREWIDE_API_KEY\` in their environment; commerce uses a one-time approval in the owner's browser). Verify with \`npx herewide doctor --site-url <site>\` and \`npx herewide doctor --wait\` before saying it works. Remove with \`npx herewide remove\` (or \`--products <list>\`): it restores exactly what it changed. Full instructions: \`.claude/skills/herewide/SKILL.md\` or \`.agents/skills/herewide/SKILL.md\`.
+Which does the person want?
+- Customers' own assistants acting on their account ("let customers' assistants book on my site"): needs herewide ${ASSISTANTS_SINCE} or later (a developer preview; 0.2.0 does not have it; not yet for a website that takes real orders). Look first: \`npx herewide@next install --products assistants --dry-run\`, ask which areas, then the same with \`--offer <those>\` (never \`all\` unasked). On their yes \`npm install herewide@next\`, run it without \`--dry-run\`, then \`npx herewide actions try <site>/api/actions --customer\`, where the person signs in and presses Allow themselves.
+- AI agents using the site with no customer signed in: \`npx herewide@next actions init --dry-run\` (the command needs ${ACTIONS_COMMAND_SINCE} or later; 0.2.0 does not have it), show the list, and give nothing protected an access without the owner's word.
+- Either of these, later: \`npx herewide status\` (${ASSISTANTS_SINCE} or later) says what is installed, reachable and seen working; follow its \`Next:\` line.
+
+To install measurement on this website: \`npx herewide install --list\` (changes nothing), then \`npx herewide install --project-key pk_… --products measurement --dry-run\`, show the changes, and on the person's yes run it without \`--dry-run\`. Products: ${INSTALL_PRODUCTS.map((p) => `\`${p.id}\``).join(', ')}. The project key is public; never ask for an API key or other secret in chat (the owner sets \`HEREWIDE_API_KEY\` in their environment; commerce uses a one-time approval in the owner's browser). Verify with \`npx herewide doctor --site-url <site>\` and \`npx herewide doctor --project-key pk_… --wait\` before saying it works. Remove with \`npx herewide remove\` (or \`--products <list>\`): it restores exactly what it changed. Full instructions: \`.claude/skills/herewide/SKILL.md\` or \`.agents/skills/herewide/SKILL.md\`.
 <!-- herewide:end -->`;
 }
 
@@ -234,39 +313,118 @@ export const actionsPrompt = (origin: string): string => `Read ${origin}/llms.tx
 /** What that assistant does, start to finish: no account, no key, nothing sent anywhere. Served in /llms.txt, before anything that needs an account. */
 export function actionsGuide(origin: string, cli: CliAvailability = 'early_access', build?: string): string {
   const cmd = cliCommand(origin, cli, build);
-  const pack = cli === 'public' ? 'herewide' : cmd.replace(/^npx (--yes )?/, '');
+  const install = cli === 'public' ? 'herewide@next' : cmd.replace(/^npx (--yes )?/, '');
+  const first = beforeInstall(cmd);
   return `## Make a website work with AI assistants (AI coding assistants start here)
 
 This is what "make my website work with AI" means: Claude, ChatGPT, Codex, Cursor and AI agents in browsers can look up and do what the website already does, such as checking a price or asking for a booking. It is free and open source (Apache-2.0), runs inside the person's own project, needs no account and no key, and sends nothing anywhere. Node.js 22.12 or later.
 
+**First, which is wanted?**
+
+${whichRoute(cmd)}
+
+### Customers sign in? Let their own assistants act for them
+
+${customersAssistants(cmd, install)}
+
+### Agents with no customer signed in
+
 **A JavaScript or TypeScript site** (Next.js, SvelteKit, Nuxt, Astro, Express, Fastify, Hono, Koa, node:http), in its folder:
 
 \`\`\`
-npm install ${pack}
-${cmd} actions init --dry-run    # what it found, what it would offer, every file it would write; changes nothing
+${first} actions init --dry-run    # what it found, what it would offer, every file it would write; changes nothing
+npm install ${install}            # only on the person's yes
 ${cmd} actions init
 ${cmd} actions check             # says "ready", or what to put right
 # start the site as usual, then:
 ${cmd} actions try <the site's own address on this computer>/api/actions
 \`\`\`
 
+The routes of NestJS, React Router and Remix are not read yet: \`init\` says so, writes nothing and names the way that works.
+
 **A site in any other language** (Python, PHP, Ruby, .NET, Java, Go) needs no code. Start it, then, with the address of its OpenAPI description (FastAPI: /openapi.json):
 
 \`\`\`
-${cmd} actions init --from <the site's own address on this computer>/openapi.json
-${cmd} actions serve            # keeps running beside the site, on port 4100
-${cmd} actions try <the address serve prints>
+${first} actions init --from <the site's own address on this computer>/openapi.json
+${first} actions serve            # keeps running beside the site, on port 4100
+${first} actions try <the address serve prints>
 \`\`\`
 
 If you cannot keep the site running, save its description to a file and use that instead of the address. For FastAPI, with \`main:app\` as its module and app: \`python -c "import json; from main import app; print(json.dumps(app.openapi()))" > openapi.json\`, then \`--from openapi.json\`.
 
 **A website of pages with no server code** has nothing for an assistant to call. Say so, and offer the measurement below instead.
 
+**Where it stands, and what is next.** ${whereItStands(cmd)}
+
 Rules:
 - Do not write an MCP server or a route by hand: \`init\` writes them.
 - Reads that anybody may already call are offered. Everything the site protects, and everything that changes something, waits in \`herewide.actions.json\` with \`"access": null\`. Leave those as they are, list them for the owner in plain words, and ask which to offer. Never set an access or \`exposeProtected\` without that answer.
 - Say that it works only when \`actions try\` has shown it, and repeat what it lists as not connected.
 
-Finish by telling the person, in a few lines: what AI can do on their website now, with the answer \`actions try\` got; what is waiting for their decision; how to see it for themselves, for example \`claude mcp add --transport http my-site <that address>/mcp\` and then asking Claude about the business; that it goes live with their next deployment; and that \`${cmd} actions remove\` takes it all out again.
+Finish by telling the person, in a few lines: what AI can do on their website now, with the answer \`actions try\` got; what is waiting for their decision; how to see it for themselves, for example \`claude mcp add --transport http my-site <that address>/mcp\` and then asking Claude about the business; that it goes live with their next deployment, provided \`herewide.actions.json\` is deployed with the build (without it the actions are off, the website works as before, and the server's log says why); and that \`${cmd} actions remove\` (without the package, \`${first} actions remove\`) takes it all out again.
+`;
+}
+
+/** What both AGENTS.md files hold for an assistant adding HereWide to a website. */
+function agentsGuide(docs: string): string {
+  return `## Which does the person want?
+
+${whichRoute()}
+
+## Customers' own assistants
+
+${customersAssistants()}
+
+More: ${docs}customers-assistants.md
+
+## Agents with no customer signed in
+
+1. \`npx herewide@next actions init --dry-run\` (the command needs ${ACTIONS_COMMAND_SINCE} or later; npm's 0.2.0 has only the library). Show the person what it would offer and what waits for them.
+2. On their yes, \`npm install herewide@next\`, then \`npx herewide actions init\`, then \`npx herewide actions check\` until it reports no problem.
+3. Start the site, then \`npx herewide actions try <its address>/api/actions\`. Say it works only for what \`try\` shows.
+4. \`npx herewide actions remove\` takes it out.
+
+More: ${docs}actions.md
+
+## Where it stands, and what is next
+
+${whereItStands()}
+
+Every message, with what to do: ${docs}troubleshooting.md
+
+## Measurement
+
+\`npx herewide install --list\`, then \`npx herewide install --dry-run\`; run without \`--dry-run\` only on the person's yes. Check with \`npx herewide doctor --site-url <their site>\`. Undo with \`npx herewide remove\`.
+
+## Never
+
+- Never give anything the site protects an access, or set \`exposeProtected\`, without the owner saying so for that operation.
+- Never approve, sign in or press Allow for the owner or a customer.
+- Never ask for, print or commit a password, API key, token or signing key.
+- Never say it works before the command that checks it has shown it.
+
+What the commands write and send: ${docs}security.md
+`;
+}
+
+/** skills/herewide/AGENTS.md in the npm package: found under node_modules by an assistant that has run `npm install`. */
+export function packageAgentsMd(): string {
+  return `# herewide: instructions for AI coding assistants
+
+This file is for adding HereWide to a website. It matches the version of the package it came in.
+
+${agentsGuide('node_modules/herewide/docs/')}`;
+}
+
+/** AGENTS.md of the public repository (packages/cli/repo/AGENTS.md here). */
+export function repoAgentsMd(): string {
+  return `# Instructions for AI coding assistants
+
+This repository is the \`herewide\` package (Apache-2.0): the command line and \`herewide/actions\`. Adding it to a website is described below. Changing this repository is at the end.
+
+${agentsGuide('docs/')}
+## Changing this repository
+
+\`npm ci\`, then \`npm run typecheck\`, \`npm test\` and \`npm run build\`. Every claim in docs/claims.md has a test: keep it true. The package has no runtime dependencies; add none. See CONTRIBUTING.md.
 `;
 }

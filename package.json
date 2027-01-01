@@ -1,8 +1,8 @@
 {
   "name": "herewide",
   "mcpName": "com.herewide/herewide",
-  "version": "0.2.3",
-  "description": "Make an existing website or API work with people and AI agents: one definition served over REST, MCP, WebMCP and UCP under the owner's rules (herewide/actions), plus website measurement with one command (npx herewide install). Every change recorded and removable.",
+  "version": "0.3.0-preview.1",
+  "description": "Let AI assistants book and order on your existing website: customers' own assistants on your sign-in (to buy, one needs a key of its own), or any agent over REST, MCP, WebMCP and UCP, under your rules. Plus website measurement with one command. Every file change recorded and removable.",
   "keywords": [
     "herewide",
     "analytics",
@@ -22,7 +22,16 @@
     "model-context-protocol",
     "ucp",
     "ai-agents",
-    "oauth"
+    "oauth",
+    "oauth2",
+    "ai-assistant",
+    "ai-agent",
+    "booking",
+    "mcp-server",
+    "chatgpt",
+    "claude",
+    "nextjs",
+    "express"
   ],
   "license": "Apache-2.0",
   "author": "LotLoop Ltd (trading as HereWide)",
@@ -41,9 +50,17 @@
   "exports": {
     "./actions": {
       "types": "./dist/actions/index.d.ts",
-      "import": "./dist/actions.js"
+      "import": "./dist/actions.js",
+      "default": "./dist/actions.js"
     },
     "./package.json": "./package.json"
+  },
+  "typesVersions": {
+    "*": {
+      "actions": [
+        "./dist/actions/index.d.ts"
+      ]
+    }
   },
   "engines": {
     "node": ">=22.12.0"
@@ -52,6 +69,7 @@
     "dist",
     "templates",
     "skills",
+    "docs",
     "README.md",
     "CHANGELOG.md",
     "LICENSE"
@@ -68,9 +86,11 @@
   },
   "devDependencies": {
     "@modelcontextprotocol/sdk": "1.32.2",
+    "@types/express": "5.0.6",
     "@types/node": "26.6.11",
     "ajv8": "npm:ajv@8.20.0",
     "esbuild": "0.28.2",
+    "express": "5.3.0",
     "typescript": "6.0.3",
     "vitest": "5.1.2",
     "zod": "4.6.7"

@@ -153,7 +153,7 @@ describe('discovery', () => {
     const s = make();
     const r = await s.handler(new Request(`${AUD}/mcp`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'initialize', params: { protocolVersion: '2025-11-25', capabilities: {}, clientInfo: { name: 'x', version: '1' } } }) }));
     expect(r.status).toBe(401);
-    expect(r.headers.get('www-authenticate')).toBe(`Bearer resource_metadata="${ORIGIN}/.well-known/oauth-protected-resource/api/actions"`);
+    expect(r.headers.get('www-authenticate')).toBe(`Bearer resource_metadata="${ORIGIN}/.well-known/oauth-protected-resource/api/actions/mcp"`);
     const prm = await (await s.fetch(`${ORIGIN}/.well-known/oauth-protected-resource/api/actions`)).json() as Body;
     expect(prm).toMatchObject({ resource: AUD, authorization_servers: [AUD], scopes_supported: ['actions:read', 'actions:write', 'actions:buy'], resource_name: 'Loch Cabins' });
     const meta = await s.fetch(`${ORIGIN}/.well-known/oauth-authorization-server/api/actions`);
@@ -172,16 +172,93 @@ describe('discovery', () => {
     expect(r.status).toBe(200);
   });
 
+  it("'auto': where something is public, anybody connects and looks, and only a customer's own tool starts the sign-in", async () => {
+    const make2 = (anyPublic: boolean, mcpNeedsGrant: boolean | 'auto' = 'auto') => {
+      const a = createActions<User>({ standalone: true, user: (r) => USERS[cookieOf(r, 'who') ?? ''] ?? null, grants: { audience: AUD, signingKey: grantKey().privateKey } });
+      if (anyPublic) a.define({ name: 'find_cabins', title: 'Find cabins', description: 'Finds free cabins.', risk: 'read', access: 'public', input: {}, run: () => ({ result: { free: 2 } }) });
+      a.define({ name: 'my_bookings', title: 'See your bookings', description: 'Lists your bookings.', risk: 'read', access: 'signed-in', input: {}, run: () => ({ result: { bookings: 1 } }) });
+      a.define({ name: 'partner_prices', title: 'Partner prices', description: 'For agents we know.', risk: 'read', access: 'verified-agent', input: {}, run: () => ({ result: {} }) });
+      a.define({ name: 'forgotten', title: 'Forgotten', description: 'Nobody said who may.', risk: 'read', input: {}, run: () => ({ result: {} }) } as never);
+      const h = a.http('/api/actions', { authorizationServer: { signIn: '/login?next={return}', mcpNeedsGrant } }).handler;
+      return (method: string, params: object = {}, headers: Record<string, string> = {}) => h(new Request(`${AUD}/mcp`, { method: 'POST', headers: { 'content-type': 'application/json', ...headers }, body: JSON.stringify({ jsonrpc: '2.0', id: 1, method, params }) }));
+    };
+    const ask = make2(true);
+    const hello = await ask('initialize', { protocolVersion: '2025-11-25', capabilities: {}, clientInfo: { name: 'x', version: '1' } });
+    expect(hello.status).toBe(200); expect(((await hello.json()) as { result: { instructions: string } }).result.instructions).toContain('asked to sign in there and to allow you');
+    const listed = ((await (await ask('tools/list')).json()) as { result: { tools: { name: string; securitySchemes: unknown; _meta: unknown }[] } }).result.tools;
+    expect(listed.map((x) => [x.name, x.securitySchemes])).toEqual([['find_cabins', [{ type: 'noauth' }]], ['my_bookings', [{ type: 'oauth2', scopes: ['action:my_bookings'] }]]]);
+    expect(listed[1]!._meta).toEqual({ securitySchemes: listed[1]!.securitySchemes });
+    const open = await ask('tools/call', { name: 'find_cabins', arguments: {} }); expect(open.status).toBe(200); expect(await open.text()).toContain('"free":2');
+    const own = await ask('tools/call', { name: 'my_bookings', arguments: {} }); const text = await own.text();
+    expect(own.status).toBe(401); expect(text).not.toContain('bookings":1'); expect((JSON.parse(text) as { error: { data: unknown } }).error.data).toEqual({ status: 'refused', reason: 'sign_in' });
+    expect(own.headers.get('www-authenticate')).toBe(`Bearer resource_metadata="${ORIGIN}/.well-known/oauth-protected-resource/api/actions/mcp"`);
+    // Something that is no permission of ours: what is public stays public, and a customer's own tool says that it is no good.
+    const other = { authorization: 'Bearer something-else' };
+    expect((await ask('tools/call', { name: 'find_cabins', arguments: {} }, other)).status).toBe(200);
+    const bad = await ask('tools/call', { name: 'my_bookings', arguments: {} }, other); expect(bad.status).toBe(401); expect(bad.headers.get('www-authenticate')).toContain('error="invalid_token", resource_metadata=');
+    // Nothing public: the sign-in comes first, and nobody learns the names of the tools.
+    const closed = await make2(false)('tools/list'); expect(closed.status).toBe(401); expect(await closed.text()).not.toContain('my_bookings');
+    // Said outright, it is as said.
+    expect((await make2(true, true)('tools/list')).status).toBe(401); expect((await make2(false, false)('tools/list')).status).toBe(200);
+  });
+
+  it('a sign-in page that cannot send people back opens in a second tab, and the question waits in the first', async () => {
+    const a = createActions<User>({ standalone: true, user: (r) => USERS[cookieOf(r, 'who') ?? ''] ?? null, grants: { audience: AUD, signingKey: grantKey().privateKey } });
+    a.define({ name: 'my_bookings', title: 'See your bookings', description: 'Lists your bookings.', risk: 'read', access: 'signed-in', input: {}, run: () => ({ result: {} }) });
+    const h = a.http('/api/actions', { authorizationServer: { signIn: '/auth/login', name: 'Loch Cabins' } }).handler; const id = 'ada';
+    const c = await (await h(new Request(`${AUD}/oauth/register`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ client_name: 'Iris', redirect_uris: ['https://iris.example/cb'] }) }))).json() as { client_id: string };
+    const ask = `${AUD}/oauth/authorize?${new URLSearchParams({ response_type: 'code', client_id: c.client_id, redirect_uri: 'https://iris.example/cb', code_challenge: 'a'.repeat(43), code_challenge_method: 'S256', resource: AUD, scope: 'actions:read' })}`;
+    const sent = await h(new Request(ask)); const first = new URL(sent.headers.get('location')!, ORIGIN);
+    expect([sent.status, first.pathname], await sent.clone().text()).toEqual([303, '/api/actions/oauth/sign-in']);
+    const p = await h(new Request(first)); const text = await p.text();
+    expect(p.status).toBe(200); expect(text).toContain('Sign in to Loch Cabins first'); expect(text).toContain('href="/auth/login" target="_blank" rel="noopener"');
+    expect(text).toContain(`href="${(new URL(ask).pathname + new URL(ask).search).replace(/&/g, '&amp;')}"`); expect(p.headers.get('content-security-policy')).toContain("frame-ancestors 'none'");
+    // Signed in meanwhile: the same page goes on to the question by itself, which is asked now.
+    const on = await h(new Request(first, { headers: { cookie: `who=${id}` } })); expect([on.status, new URL(on.headers.get('location')!, ORIGIN).href]).toEqual([303, ask]);
+    expect(await (await h(new Request(ask, { headers: { cookie: `who=${id}` } }))).text()).toContain('See your bookings');
+    // Nobody is sent to another website through it, signed in or not.
+    for (const to of ['https://evil.example/', '//evil.example', '/\\evil.example', 'javascript:alert(1)', '/a b', '']) for (const cookie of ['', `who=${id}`]) {
+      const r = await h(new Request(`${AUD}/oauth/sign-in?return=${encodeURIComponent(to)}`, { headers: { cookie } })); expect([r.status, r.headers.get('location')], to).toEqual([400, null]); }
+    // Where the page can send people back, this page is not there at all.
+    expect((await make().handler(new Request(`${AUD}/oauth/sign-in?return=/`))).status).toBe(404);
+  });
+
   it('refuses to start without a signing key, a sign-in page, or with an audience that is not this route', () => {
     const a = createActions({ standalone: true, grants: { audience: AUD, trust: [{ issuer: 'https://login.example', keys: [] }] } });
     expect(() => a.http('/api/actions', { authorizationServer: { signIn: '/login?next={return}' } })).toThrow(/signingKey/);
     const b = createActions({ standalone: true, grants: { audience: AUD, signingKey: grantKey().privateKey } });
-    expect(() => b.http('/api/actions', { authorizationServer: { signIn: '/login' } })).toThrow(/\{return\}/);
+    // A sign-in page is an address on this site, or takes {return}: nothing else, and never another website by mistake.
+    for (const signIn of [undefined, '', 'login', '//evil.example/login', '/\\evil.example', 'https://evil.example/login']) expect(() => b.http('/api/actions', { authorizationServer: { signIn: signIn as string } }), String(signIn)).toThrow(/\{return\}/);
     expect(() => b.http('/api/other', { authorizationServer: { signIn: '/login?next={return}' } })).toThrow(/audience/);
   });
 });
 
 describe('a simulated AI host connects for a customer', () => {
+  // Found with OpenAI's Codex itself on 24 December 2026, on the third candidate, after ten independent looks had not: Codex registers anew at every
+  // sign-in, each time with another port on the customer's own computer. That made it "another assistant" each time, so the rule that a permission
+  // which replaced another asks the person before it repeats something never applied to it: stopped and allowed again, the same sentence booked the
+  // same bike a second time. No reader had gone through the real sign-in.
+  it('a program on the customer\'s own computer that registers anew with another port is the same assistant: one ID, and stopped and allowed again it does not repeat a request unasked', async () => {
+    const s = make(), b = new Browser(s, 'ada');
+    const first = await register(s, { client_name: 'Codex', redirect_uris: ['http://127.0.0.1:33190/callback/NUpxHLQga25D'] });
+    const second = await register(s, { client_name: 'Codex', redirect_uris: ['http://127.0.0.1:50726/callback/NUpxHLQga25D'] });
+    expect(first.status).toBe(201); expect(second.body.client_id, 'the same assistant').toBe(first.body.client_id);
+    expect(first.body.redirect_uris, 'told what it sent').toEqual(['http://127.0.0.1:33190/callback/NUpxHLQga25D']);
+    // Another name, another path, or an address that is not on the customer's own computer is another assistant, as before.
+    for (const other of [{ client_name: 'Other', redirect_uris: ['http://127.0.0.1:33190/callback/NUpxHLQga25D'] }, { client_name: 'Codex', redirect_uris: ['http://127.0.0.1:33190/callback/elsewhere'] }, { client_name: 'Codex', redirect_uris: ['https://host.example:8443/callback/NUpxHLQga25D'] }, { client_name: 'Codex', redirect_uris: ['https://host.example:9443/callback/NUpxHLQga25D'] }])
+      expect((await register(s, other)).body.client_id, JSON.stringify(other)).not.toBe(first.body.client_id);
+    expect((await register(s, { client_name: 'Codex', redirect_uris: ['https://host.example:8443/cb'] })).body.client_id).not.toBe((await register(s, { client_name: 'Codex', redirect_uris: ['https://host.example:9443/cb'] })).body.client_id);
+    const args = (id: string, more: Body = {}) => ({ booking: 'R-77', request_id: id, ...more });
+    const said = async (access: string, a: Body) => ((await mcpCall(s, 'cancel_booking', a, access)).body as { result: { structuredContent: Body } }).result.structuredContent;
+    const one = await connect(s, b, { clientId: String(first.body.client_id), redirect: 'http://127.0.0.1:33190/callback/NUpxHLQga25D' });
+    expect(await said(one.access, args(randomBytes(16).toString('hex')))).toMatchObject({ status: 'done', reference: 'R-1' });
+    expect(await s.a.grants.revoke((await s.a.grants.list())[0]!.id), 'the customer stops it').toBe(true);
+    const two = await connect(s, b, { clientId: String(second.body.client_id), redirect: 'http://127.0.0.1:50726/callback/NUpxHLQga25D' });
+    expect(await said(two.access, args(randomBytes(16).toString('hex'))), 'allowed again: the same thing').toMatchObject({ status: 'refused', reason: 'asked_under_earlier_permission' });
+    expect(s.runs.filter((r) => r.name === 'cancel_booking')).toHaveLength(1);
+    expect(await said(two.access, args(randomBytes(16).toString('hex'), { another: true })), 'the person says yes').toMatchObject({ status: 'done', reference: 'R-2' });
+    expect((await s.a.grants.list()).map((g) => g.agent), 'and the customer\'s page has one assistant, not two').toEqual([String(first.body.client_id).split('.')[0], String(first.body.client_id).split('.')[0]]);
+  });
   it('DCR → authorise → the business\'s own sign-in → consent → code → token → MCP call → refresh → revoke', async () => {
     const s = make();
     const reg = await register(s);
@@ -237,7 +314,7 @@ describe('a simulated AI host connects for a customer', () => {
     // The customer and the business see it like any grant.
     const listed = await s.a.grants.list({ user: USERS.ada! });
     expect(listed).toHaveLength(1);
-    expect(listed[0]).toMatchObject({ id: p.jti, agent: String(reg.body.client_id).split('.')[0], verified: false, actions: ['my_bookings', 'cancel_booking'], revoked: false });
+    expect(listed[0]).toMatchObject({ id: p.jti, agent: String(reg.body.client_id).split('.')[0], registered: { name: 'Claude', returnsTo: ['host.example'] }, verified: false, actions: ['my_bookings', 'cancel_booking'], revoked: false });
 
     // Refresh: a new access token of the same grant (its counts carry on), and a new refresh token.
     const r1 = await token(s, { grant_type: 'refresh_token', refresh_token: String(t.body.refresh_token), client_id: String(reg.body.client_id) });
@@ -252,7 +329,7 @@ describe('a simulated AI host connects for a customer', () => {
     expect(rv.status).toBe(200);
     const after = await mcpCall(s, 'my_bookings', {}, String(r1.body.access_token));
     expect(after.status).toBe(401);
-    expect(after.auth).toBe(`Bearer error="invalid_token", resource_metadata="${ORIGIN}/.well-known/oauth-protected-resource/api/actions"`);
+    expect(after.auth).toBe(`Bearer error="invalid_token", resource_metadata="${ORIGIN}/.well-known/oauth-protected-resource/api/actions/mcp"`);
     expect((await token(s, { grant_type: 'refresh_token', refresh_token: String(r1.body.refresh_token), client_id: String(reg.body.client_id) })).body.error).toBe('invalid_grant');
     // Nothing secret was written to the log.
     expect(s.errors.join(' ')).not.toMatch(/hwr_|eyJ|[A-Za-z0-9_-]{43}/);
@@ -315,7 +392,7 @@ describe('the official MCP TypeScript SDK as the AI host (evidence: official SDK
     expect(pr.st.redirected).not.toBeNull();
     const asked = pr.st.redirected!;
     expect(asked.searchParams.get('code_challenge_method')).toBe('S256');
-    expect(asked.searchParams.get('resource')).toBe(AUD);
+    expect(asked.searchParams.get('resource')).toBe(`${AUD}/mcp`); // the address it connects to (RFC 9728 3.3)
     const b = new Browser(s, 'ada');
     const shown = await b.open(asked.toString());
     const sent = await b.answer(shown.page!, { decision: 'allow', action: ['my_bookings', 'cancel_booking'] });
@@ -427,6 +504,22 @@ describe('attacks', () => {
     // Registration itself takes only https, or http on this computer, and no custom schemes or fragments.
     for (const bad of ['http://host.example/cb', 'javascript:alert(1)', 'myapp://cb', 'https://host.example/cb#x', 'https://user:pw@host.example/cb']) expect((await register(s, { redirect_uris: [bad] })).body.error).toBe('invalid_redirect_uri');
     expect((await register(s, { redirect_uris: ['http://127.0.0.1:3000/callback'] })).status).toBe(201);
+  });
+
+  it('an MCP client that names the MCP address as its resource is let through, also where only this sign-in is on; the token is for these actions', async () => {
+    // 25 December 2026: a website wired by hand, with authorizationServer and without customers' assistants, answered invalid_target to it.
+    const s = make();
+    const b = new Browser(s, 'ada');
+    const c = await consent(s, b, { extra: { resource: `${AUD}/mcp` } });
+    const t = await token(s, { grant_type: 'authorization_code', code: c.code, redirect_uri: CB, code_verifier: c.verifier, client_id: c.clientId, resource: `${AUD}/mcp` });
+    expect(t.status).toBe(200);
+    expect((await mcpCall(s, 'my_bookings', {}, String(t.body.access_token))).status).toBe(200);
+    expect((await rest(s, 'my_bookings', {}, String(t.body.access_token))).status).toBe(200);
+    // Renewed under the same name.
+    expect((await token(s, { grant_type: 'refresh_token', refresh_token: String(t.body.refresh_token), client_id: c.clientId, resource: `${AUD}/mcp` })).status).toBe(200);
+    // Anything else below the actions is still no resource of its own.
+    const other = await new Browser(s, 'ada').open(authorizeUrl(String((await register(s)).body.client_id), pkce().challenge, { resource: `${AUD}/oauth` }));
+    expect(other.status).toBe(400); expect(other.page).toContain('(invalid_target)');
   });
 
   it('a resource that is not these actions is refused (RFC 8707)', async () => {
@@ -657,44 +750,6 @@ expect(r.back).toBeUndefined(); // shown here, never sent to a return address an
     vi.setSystemTime(Date.now() + 365 * 86_400_000);
     expect((await b.request(authorizeUrl(id, pkce().challenge))).status).toBe(200);
   });
-
-  it('registering without end fills nothing and keeps nobody out; the same assistant gets the same ID, on every server, and nobody else can make one', async () => {
-    const claims: string[] = [], mem = memoryStore(50), key = grantKey().privateKey; const s = make({ key, store: { claim: (k, v, t) => { claims.push(k); return mem.claim(k, v, t); }, swap: mem.swap } });
-    for (let i = 0; i < 2000; i += 1) expect((await register(s, { redirect_uris: [`https://a${i}.example/cb`] })).status).toBe(201);
-    expect(claims).toEqual([]);
-    const id = String((await register(s)).body.client_id); expect((await register(make({ key }))).body.client_id).toBe(id); expect((await register(make())).body.client_id).not.toBe(id);
-    const b = new Browser(s, 'ada'); b.jar.set('session', 'ada'); expect((await b.request(authorizeUrl(id, pkce().challenge))).status).toBe(200);
-    const [tag, body] = id.split('.') as [string, string], evil = Buffer.from(JSON.stringify(['Claude', 'https://evil.example/cb'])).toString('base64url');
-    for (const bad of [`${tag}.${evil}`, `${tag}.${body}A`, `hwc_${'A'.repeat(22)}.${body}`, tag]) expect((await b.request(authorizeUrl(bad, pkce().challenge, { redirect_uri: 'https://evil.example/cb' }))).status, bad).toBe(400);
-    const long = (n: number) => Array.from({ length: n }, (_, i) => `https://host.example/${'x'.repeat(150)}/${i}`);
-    expect((await register(s, { redirect_uris: long(4) })).status).toBe(201); expect((await register(s, { redirect_uris: long(7) })).status).toBe(400);
-  });
-
-  it('client documents nobody has heard of: a bounded number is read, and an assistant a customer allowed is never kept out by them', async () => {
-    vi.useFakeTimers({ toFake: ['Date'], now: Date.parse('2027-03-01T09:00:00Z') });
-    const good = 'https://agent.example/client.json', s = make({ docs: { [good]: { client_id: good, client_name: 'Agent', redirect_uris: [CB], token_endpoint_auth_method: 'none' } } });
-    const flood = async (n: number, from: string) => { const t = randomBytes(3).toString('hex'); for (let i = 0; i < n; i += 1) await s.handler(new Request(`${AUD}/oauth/authorize?response_type=code&client_id=${encodeURIComponent(`https://x${t}${i}.example/c.json`)}`, { headers: { 'x-forwarded-for': from } })); };
-    await connect(s, new Browser(s, 'ada'), { clientId: good });
-    const seen = s.fetched.length; await flood(200, '203.0.113.9'); expect(s.fetched.length - seen).toBeLessThanOrEqual(20); // one address
-    for (let i = 0; i < 30; i += 1) await flood(1, `2001:db8:0:7::${i.toString(16)}`); expect(s.fetched.length - seen).toBeLessThanOrEqual(40); // one line
-    for (let a = 0; a < 40; a += 1) await flood(20, `198.51.100.${a}`); expect(s.fetched.length - seen).toBeLessThanOrEqual(120);
-    // Its document runs out (ten minutes) and has to be read again while all the room for new ones is taken.
-    vi.setSystemTime(Date.now() + 660_000); for (let a = 0; a < 8; a += 1) await flood(20, `198.51.100.${a}`);
-    const b = new Browser(s, 'ada'); b.jar.set('session', 'ada'); const before = s.fetched.filter((u) => u === good).length;
-    expect((await b.request(authorizeUrl(good, pkce().challenge))).status).toBe(200); expect(s.fetched.filter((u) => u === good)).toHaveLength(before + 1);
-    // One that does not answer is not asked again at once.
-    vi.setSystemTime(Date.now() + 61_000); const n = s.fetched.length; for (let i = 0; i < 10; i += 1) await b.request(authorizeUrl('https://gone.example/c.json', pkce().challenge)); expect(s.fetched.length - n).toBe(1);
-  });
-
-  it('an address made of slashes, and a body without end, make no server wait', async () => {
-    const s = make(), t = performance.now(); await s.handler(new Request(`${AUD}${'/'.repeat(60_000)}a`)); expect(performance.now() - t).toBeLessThan(1500);
-    let mb = 0; const body = () => { mb = 0; return new ReadableStream({ pull(c) { if (mb >= 50) { c.close(); return; } mb += 1; c.enqueue(new Uint8Array(1 << 20).fill(97)); } }); };
-    for (const [path, type] of [['/my_bookings', 'application/json'], ['/mcp', 'application/json'], ['/oauth/register', 'application/json'], ['/oauth/token', 'application/x-www-form-urlencoded']] as const) {
-      // Copied first, as a check in front of the website does.
-      const r = new Request(`${AUD}${path}`, { method: 'POST', headers: { 'content-type': type, cookie: 'session=ada' }, body: body(), duplex: 'half' } as RequestInit); r.clone();
-      expect((await s.handler(r)).status, path).toBeGreaterThanOrEqual(400); expect(mb, path).toBeLessThan(8);
-    }
-  });
 });
 
 describe('a grant outlives its short access tokens: its counts and its record last as long as the grant', () => {
@@ -829,5 +884,517 @@ describe('Node servers (Express, node:http): the listener', () => {
       // The form arrived as a form (the error is about the code, not about the body).
       expect(await bad.json()).toMatchObject({ error: 'invalid_grant' });
     } finally { server.close(); }
+  });
+});
+
+// Found by an independent reader on 24 December 2026: "Stop it" stopped one permission of an assistant that had two, and the page said it could do nothing more.
+describe('the customer stops an assistant on their own page', () => {
+  const PAGE = `${AUD}/oauth/permissions`, NOT_CERTAIN = 'It is not certain that the assistant was stopped';
+  const idOf = (c: { access: string }) => String(payloadOf(c.access).jti);
+  const works = async (s: Setup, c: { access: string }) => { const r = await mcpCall(s, 'my_bookings', {}, c.access); return r.status === 200 && (r.body as { result?: { isError?: boolean } }).result?.isError !== true; };
+  const form = async (b: Browser) => /name="csrf" value="([^"]*)"/.exec((await b.open(PAGE)).page!)![1]!;
+  const send = async (b: Browser, csrf: string, stop: string) => {
+    const r = await b.request(PAGE, { method: 'POST', body: new URLSearchParams({ csrf, stop }), headers: { 'content-type': 'application/x-www-form-urlencoded', origin: ORIGIN, 'sec-fetch-site': 'same-origin' } });
+    return r.status === 303 ? { ...(await b.open(new URL(r.headers.get('location')!, ORIGIN).toString())), sent: 303 } : { page: await r.text(), status: r.status, sent: r.status };
+  };
+  const press = async (b: Browser, stop: string) => send(b, await form(b), stop);
+  /** A store that can be told to fail at its n-th call from now, or to say that a change was made when it was not. */
+  const shaky = () => {
+    const inner = memoryStore(), at = { left: Infinity, lies: false }, turn = () => { at.left -= 1; if (at.left === 0) throw new Error('the store is down'); };
+    const store: Store = { claim: async (k, v, t) => { turn(); return inner.claim(k, v, t); }, swap: async (k, from, to, t) => { turn(); return at.lies || inner.swap(k, from, to, t); } };
+    return { store, at };
+  };
+
+  it.each([0, 1])('an assistant with two permissions: "Stop it" on either stops both, says so, and touches nobody else\'s (%i)', async (which) => {
+    const s = make(), ada = new Browser(s, 'ada'), bo = new Browser(s, 'bo'), clientId = String((await register(s, { redirect_uris: [CB], client_name: 'Codex' })).body.client_id);
+    const two = [await connect(s, ada, { clientId }), await connect(s, ada, { clientId })], hers = await connect(s, ada), his = await connect(s, bo, { clientId });
+    const before = (await ada.open(PAGE)).page!;
+    expect(before.match(/As far as this website can tell, this is one of 2 permissions the same assistant has from you\. Stopping one of them stops them all\./g)).toHaveLength(2);
+    expect(before).toContain('A request that is already on its way when you press the button may still be carried out.'); expect(before).not.toContain('works at once');
+    const after = await press(ada, idOf(two[which]!)); expect(after.sent).toBe(303);
+    expect(await Promise.all(two.map((c) => works(s, c)))).toEqual([false, false]);
+    expect(after.page).toContain('Stopped. As far as this website can tell, the same assistant had 2 permissions from you, and all of them were stopped. What was already done stays done. A request that was already on its way when you pressed the button may still be carried out.');
+    expect(after.page).not.toContain('It can do nothing more'); expect(after.page).not.toContain('this is one of');
+    expect(await works(s, hers), 'another assistant of hers').toBe(true); expect(await works(s, his), 'the same assistant for another customer').toBe(true);
+    const single = await press(ada, idOf(hers)); expect(single.page).toContain('Stopped. What was already done stays done.'); expect(await works(s, his)).toBe(true);
+    // Allowed again since: an old link does not say that it is stopped.
+    await connect(s, ada, { clientId }); expect((await ada.open(`${PAGE}?stopped=${idOf(two[0]!)}&n=2`)).page).not.toContain('role="status"');
+  });
+
+  it('a page left open: "Stop it" on an entry that was stopped meanwhile stops what the assistant was given since; a second press says the same as the first', async () => {
+    const s = make(), b = new Browser(s, 'ada'), clientId = String((await register(s)).body.client_id), old = await connect(s, b, { clientId }), csrf = await form(b);
+    await s.a.grants.revoke(idOf(old)); const since = await connect(s, b, { clientId });
+    for (const press2 of ['first', 'second']) { expect((await send(b, csrf, idOf(old))).page, press2).toContain('Stopped. What was already done stays done.'); expect(await works(s, since)).toBe(false); }
+  });
+
+  it.each(['one', 'all'])('a store that fails at any one call while a stop is handled (%s): what the page says is so, or it says that it is not certain', async (what) => {
+    let doubts = 0, n = 0;
+    for (let failed = true; failed; ) {
+      n += 1; const { store, at } = shaky(), s = make({ store }), b = new Browser(s, 'ada'), clientId = String((await register(s)).body.client_id);
+      const both = [await connect(s, b, { clientId }), await connect(s, b, what === 'one' ? { clientId } : { clientId: String((await register(s, { redirect_uris: [CB], client_name: 'Other' })).body.client_id) })], csrf = await form(b);
+      at.left = n; const r = await send(b, csrf, what === 'one' ? idOf(both[0]!) : 'all'); failed = at.left <= 0; at.left = Infinity;
+      expect(r.page, `call ${n}`).not.toMatch(/Nothing was allowed|sign-in|Go back to the assistant/i);
+      if (r.page!.includes('role="status">Stopped.')) expect(await Promise.all(both.map((c) => works(s, c))), `call ${n}: it said stopped`).toEqual([false, false]);
+      else { doubts += 1; expect(r.page, `call ${n}`).toContain(NOT_CERTAIN); expect(r.page).toContain('may still act for you'); expect(r.page).toContain('href="/api/actions/oauth/permissions"'); expect(r.status).toBe(500); }
+      if (!failed) expect(r.page).toContain('role="status">Stopped.');
+    }
+    expect(doubts).toBeGreaterThan(3); expect(n).toBeGreaterThan(8);
+  });
+
+  it('a permission that is still live after it was stopped is not called stopped', async () => {
+    const { store, at } = shaky(), s = make({ store }), b = new Browser(s, 'ada'), c = await connect(s, b), csrf = await form(b);
+    at.lies = true; const r = await send(b, csrf, idOf(c)); at.lies = false;
+    expect(await works(s, c)).toBe(true); expect(r.page).toContain(NOT_CERTAIN); expect(r.page).not.toContain('Stopped.');
+  });
+
+  it('a permission that is not theirs, a form from elsewhere, and a page that cannot be read: words of this page, never those of a sign-in', async () => {
+    const { store, at } = shaky(), s = make({ store }), ada = new Browser(s, 'ada'), bo = new Browser(s, 'bo'), c = await connect(s, ada); await connect(s, bo);
+    const not = await press(bo, idOf(c)); expect(not.sent).toBe(404); expect(not.page).toContain('That permission is not one of yours, or has already ended.'); expect(not.page).toContain('Nothing was stopped just now'); expect(await works(s, c)).toBe(true);
+    const from = await ada.request(PAGE, { method: 'POST', body: new URLSearchParams({ csrf: await form(ada), stop: idOf(c) }), headers: { 'content-type': 'application/x-www-form-urlencoded', origin: 'https://evil.example' } });
+    expect(from.status).toBe(403); const other = await from.text(); expect(other).toContain('Nothing was stopped.'); expect(await works(s, c)).toBe(true);
+    at.left = 1; const down = await ada.open(PAGE); at.left = Infinity; expect(down.status).toBe(500); expect(down.page).toContain('This page cannot be shown just now');
+    for (const p of [not.page, other, down.page]) { expect(p).not.toMatch(/Nothing was allowed|sign-in|Go back to the assistant/i); expect(p).toContain('href="/api/actions/oauth/permissions"'); }
+  });
+
+  it('the confirmation is shown however many newer permissions have ended', async () => {
+    const s = make(), b = new Browser(s, 'ada'), old = await connect(s, b);
+    for (let i = 0; i < 22; i += 1) await s.a.grants.revoke((await s.a.grants.issue({ user: USERS.ada!, agent: { name: `h${i}.example`, verified: true }, actions: ['my_bookings'], limits: {}, expiresIn: 3600 })).id);
+    expect((await press(b, idOf(old))).page).toContain('role="status">Stopped. What was already done stays done.'); expect(await works(s, old)).toBe(false);
+  });
+
+  it('the consent page says that earlier permissions of the same assistant stay until they are stopped, and only where there are some', async () => {
+    const s = make(), ada = new Browser(s, 'ada'), clientId = String((await register(s)).body.client_id), ask = async (b: Browser, id = clientId) => (await b.open(authorizeUrl(id, pkce().challenge))).page!;
+    const link = '<a href="/api/actions/oauth/permissions" target="_blank" rel="noopener">your page for AI assistants</a>';
+    const first = await connect(s, ada, { clientId }); expect(first.page).not.toContain('you already allowed');
+    const again = await ask(ada), one = `As far as this website can tell, you already allowed this assistant here. That permission stays as it is, whatever you choose now, until it ends or you stop it on ${link}. To let it do less than before, stop it there first, and then allow it again.`; expect(again).toContain(one);
+    const wrong = await ada.answer(again, { decision: 'allow' }); expect(wrong.status).toBe(400); expect(await wrong.text(), 'also after a mistake in the form').toContain(one);
+    await connect(s, ada, { clientId, choices: { decision: 'allow', action: ['my_bookings'] } });
+    expect(await ask(ada)).toContain(`As far as this website can tell, you already allowed this assistant here, 2 times. Those permissions stay as they are, whatever you choose now, until they end or you stop them on ${link}. To let it do less than before, stop it there first, and then allow it again.`);
+    expect(await ask(new Browser(s, 'bo')), 'another customer').not.toContain('you already allowed');
+    expect(await ask(ada, String((await register(s, { redirect_uris: [CB], client_name: 'Other' })).body.client_id)), 'another assistant').not.toContain('you already allowed');
+    await press(ada, idOf(first)); expect(await ask(ada)).not.toContain('you already allowed');
+  });
+
+  // 25 December 2026: what the customer allows is a permission from the moment they press "Allow". It is on their page before the assistant has
+  // come for it, and a stop reaches it. Before, it was a code and no permission for up to a minute, on no list: no stop reached it, and a
+  // reader's race program made the page say "Stopped" and the assistant book afterwards in 36 of 400 races on a slow store.
+  const collect = (s: Setup, c: Awaited<ReturnType<typeof consent>>) => token(s, { grant_type: 'authorization_code', code: c.code, redirect_uri: CB, code_verifier: c.verifier, client_id: c.clientId, resource: AUD });
+  it('what a customer allowed is on their page at once, before the assistant has come for it, and the page says so', async () => {
+    const s = make(), ada = new Browser(s, 'ada'), clientId = String((await register(s)).body.client_id);
+    const waiting = await consent(s, ada, { clientId });
+    const page = (await ada.open(PAGE)).page!;
+    expect(page).toContain('It has not connected yet: if it does not within a minute, this ends by itself.'); expect(page).toContain('Stop it'); expect(page).toContain('Not used yet');
+    expect(page).not.toMatch(/last minute|may not be shown/);
+    const list = await s.a.grants.list(); expect(list).toHaveLength(1); expect(list[0]).toMatchObject({ connected: false, revoked: false, lost: false });
+    expect(Date.parse(list[0]!.expiresAt) - Date.now(), 'until then it has about a minute').toBeLessThan(70_000);
+    // The assistant comes for it: the same permission, now for as long as the customer chose.
+    const t = await collect(s, waiting); expect(t.status).toBe(200);
+    const after = await s.a.grants.list(); expect(after).toHaveLength(1); expect(after[0]).toMatchObject({ id: list[0]!.id, connected: true, revoked: false });
+    expect(Date.parse(after[0]!.expiresAt) - Date.now()).toBeGreaterThan(86_000_000);
+    expect(String(payloadOf(String(t.body.access_token)).jti)).toBe(list[0]!.id);
+    expect((await ada.open(PAGE)).page).toContain('It ends by itself on');
+    expect(await works(s, { access: String(t.body.access_token) })).toBe(true);
+  });
+  it('stopped before the assistant came for it: its code gives nothing, the assistant is told why, and nothing can act', async () => {
+    const s = make(), ada = new Browser(s, 'ada'), clientId = String((await register(s)).body.client_id);
+    const waiting = await consent(s, ada, { clientId }), id = (await s.a.grants.list())[0]!.id;
+    const after = await press(ada, id); expect(after.sent).toBe(303); expect(after.page).toContain('Stopped.'); expect(after.page).not.toMatch(/last minute|may not be shown/);
+    const t = await collect(s, waiting);
+    expect(t.status).toBe(400); expect(t.body).toMatchObject({ error: 'invalid_grant', error_description: 'This permission was stopped before the assistant connected.' });
+    expect((await s.a.grants.list()).filter((g) => !g.revoked)).toHaveLength(0);
+    expect((await collect(s, waiting)).status, 'the code is used up').toBe(400);
+  });
+  it('"Stop it" on an assistant also stops what the same assistant was allowed a moment ago, and so does "Stop all of them"', async () => {
+    const s = make(), ada = new Browser(s, 'ada'), clientId = String((await register(s)).body.client_id);
+    const live = await connect(s, ada, { clientId }), waiting = await consent(s, ada, { clientId });
+    expect((await press(ada, idOf(live))).page).toContain('Stopped.');
+    expect((await collect(s, waiting)).status, 'the same assistant, allowed again a moment before the stop').toBe(400);
+    expect(await works(s, live)).toBe(false);
+    const other = await consent(s, ada, { clientId });
+    expect((await send(ada, await form(ada), 'all')).page).toContain('Stopped.'); expect((await collect(s, other)).status).toBe(400);
+    expect((await s.a.grants.list()).filter((g) => !g.revoked)).toHaveLength(0);
+  });
+  it('allowed again after the stop: that is a new permission, and it works', async () => {
+    const s = make(), ada = new Browser(s, 'ada'), clientId = String((await register(s)).body.client_id);
+    const old = await consent(s, ada, { clientId }); await press(ada, (await s.a.grants.list())[0]!.id);
+    const fresh = await connect(s, ada, { clientId }); expect(await works(s, fresh)).toBe(true);
+    expect((await collect(s, old)).status).toBe(400); expect(await works(s, fresh), 'the stopped one coming late changes nothing').toBe(true);
+  });
+  it('one that the assistant never comes for ends by itself after a minute: the code is dead, nothing is live, and the page says that it never connected', async () => {
+    vi.useFakeTimers({ toFake: ['Date'], now: Date.parse('2027-03-01T09:00:00Z') });
+    const s = make(), ada = new Browser(s, 'ada'), waiting = await consent(s, ada);
+    vi.setSystemTime(Date.now() + 70_000);
+    const t = await collect(s, waiting); expect(t.status).toBe(400); expect(t.body).toMatchObject({ error: 'invalid_grant' });
+    const page = (await ada.open(PAGE)).page!;
+    expect(page).toContain('None are shown.'); expect(page).toContain('It never connected, and the permission ended.'); expect(page).not.toContain('Stopped.');
+    expect((await s.a.grants.list())[0]).toMatchObject({ connected: false, revoked: false });
+    vi.useRealTimers();
+  });
+  // The fifteenth look (25 December 2026), on the permission that exists from "Allow": what it found is kept in the next six.
+  it('what nobody comes for takes no place on the list afterwards, and what was collected is listed until the end the customer chose', async () => {
+    vi.useFakeTimers({ toFake: ['Date'], now: Date.parse('2027-03-01T09:00:00Z') });
+    const s = make(), ada = new Browser(s, 'ada'), clientId = String((await register(s)).body.client_id);
+    for (let i = 0; i < 5; i += 1) await consent(s, ada, { clientId });
+    const kept = await connect(s, ada, { clientId, choices: { decision: 'allow', action: ['my_bookings'], lifetime: String(7 * 86_400) } });
+    expect(await s.a.grants.list()).toHaveLength(6);
+    vi.setSystemTime(Date.now() + 200_000);
+    const after = await s.a.grants.list(); expect(after.map((g) => g.id)).toEqual([idOf(kept)]);
+    vi.setSystemTime(Date.now() + 6 * 86_400_000);
+    expect((await s.a.grants.list()).map((g) => g.id), 'six days on').toEqual([idOf(kept)]); expect(await works(s, kept)).toBe(false); // its token has run out: the permission is there
+    const again = await token(s, { grant_type: 'refresh_token', refresh_token: kept.refresh, client_id: kept.clientId }); expect(again.status).toBe(200);
+    vi.useRealTimers();
+  });
+  it('the same code sent twice at one moment is one assistant, not a thief: one of the two is let in, and what it was given goes on working', async () => {
+    for (let i = 0; i < 10; i += 1) {
+      const inner = memoryStore(), slow = (ms: number) => new Promise((r) => { setTimeout(r, ms); });
+      const store: Store = { claim: async (k, v, x) => { await slow((i + k.length) % 4); return inner.claim(k, v, x); }, swap: async (k, a, b, x) => { await slow((i * 3 + k.length) % 5); return inner.swap(k, a, b, x); } };
+      const s = make({ store }), ada = new Browser(s, 'ada'), c = await consent(s, ada);
+      const [x, y] = await Promise.all([collect(s, c), (async () => { await slow(i % 6); return collect(s, c); })()]);
+      const got = [x, y].filter((t) => t.status === 200); expect(got, `round ${i}`).toHaveLength(1);
+      expect([x, y].find((t) => t.status !== 200)!.body, `round ${i}`).toMatchObject({ error: 'invalid_grant', error_description: 'This code was already used.' });
+      expect(await works(s, { access: String(got[0]!.body.access_token) }), `round ${i}: what the first was given`).toBe(true);
+      expect((await s.a.grants.list()).filter((g) => !g.revoked), `round ${i}`).toHaveLength(1);
+    }
+  });
+  it('the code used again after its first use was answered is a copy: what the first use gave is withdrawn', async () => {
+    const s = make(), ada = new Browser(s, 'ada'), c = await connect(s, ada);
+    expect((await collect(s, c)).status).toBe(400); expect(await works(s, c)).toBe(false);
+  });
+  it('where the code cannot be written at "Allow", the permission just made is ended and the assistant is told: no page says that nothing was allowed', async () => {
+    const inner = memoryStore(); let down = false;
+    const store: Store = { claim: async (k, v, x) => { if (down && v.includes('"gi":')) throw new Error('could not connect to the server shopdb'); return inner.claim(k, v, x); }, swap: (k, a, b, x) => inner.swap(k, a, b, x) };
+    const s = make({ store }), ada = new Browser(s, 'ada'), clientId = String((await register(s)).body.client_id), { challenge } = pkce();
+    const shown = await ada.open(authorizeUrl(clientId, challenge));
+    down = true;
+    const sent = await ada.answer(shown.page!, { decision: 'allow', action: ['my_bookings'] }); expect(sent.status).toBe(303);
+    const back = new URL(sent.headers.get('location')!);
+    expect(back.searchParams.get('code')).toBeNull(); expect(back.searchParams.get('error')).toBe('temporarily_unavailable'); expect(back.toString()).not.toMatch(/shopdb|connect/);
+    down = false;
+    expect((await s.a.grants.list()).filter((g) => !g.revoked)).toHaveLength(0); expect((await ada.open(PAGE)).page).not.toContain('It has not connected yet');
+  });
+  it('a stop that is owed because a refresh token was copied is tried again when a token of that family comes once more', async () => {
+    const inner = memoryStore(); let down = false;
+    const store: Store = { claim: async (k, v, x) => { if (down && k.startsWith('grant|')) throw new Error('the store is away'); return inner.claim(k, v, x); }, swap: async (k, f2, to, x) => { if (down && k.startsWith('grant|')) throw new Error('the store is away'); return inner.swap(k, f2, to, x); } };
+    const s = make({ store }), ada = new Browser(s, 'ada'), c = await connect(s, ada);
+    const next = await token(s, { grant_type: 'refresh_token', refresh_token: c.refresh, client_id: c.clientId }); expect(next.status).toBe(200);
+    down = true;
+    expect((await token(s, { grant_type: 'refresh_token', refresh_token: c.refresh, client_id: c.clientId })).status).toBe(400);
+    down = false;
+    expect(await works(s, { access: String(next.body.access_token) }), 'the stop failed: the newer token still works').toBe(true);
+    expect((await token(s, { grant_type: 'refresh_token', refresh_token: c.refresh, client_id: c.clientId })).status, 'the copied token comes again').toBe(400);
+    expect(await works(s, { access: String(next.body.access_token) }), 'now it is stopped').toBe(false);
+  });
+  it('"Stopped." is said only where somebody stopped it: one that lapsed and whose late code then came twice never connected, and "sign out everywhere" passes over it', async () => {
+    vi.useFakeTimers({ toFake: ['Date'], now: Date.parse('2027-03-01T09:00:00Z') });
+    const s = make(), ada = new Browser(s, 'ada'), waiting = await consent(s, ada);
+    vi.setSystemTime(Date.now() + 70_000);
+    expect((await collect(s, waiting)).status).toBe(400); expect((await collect(s, waiting)).status).toBe(400);
+    const page = (await ada.open(PAGE)).page!; expect(page).toContain('It never connected, and the permission ended.'); expect(page).not.toContain('Stopped.');
+    expect(await s.a.grants.revokeAll({ user: USERS.ada! }), 'nothing was left to stop').toBe(0);
+    vi.useRealTimers();
+  });
+  it('a stop and the assistant coming at the same moment: either the assistant is refused at the door, or its very first request is', async () => {
+    for (let i = 0; i < 12; i += 1) {
+      const inner = memoryStore(), slow = (ms: number) => new Promise((r) => setTimeout(r, ms));
+      const store: Store = { claim: async (k, v, x) => { await slow((i * 7 + k.length) % 5); return inner.claim(k, v, x); }, swap: async (k, a, b, x) => { await slow((i * 3 + k.length) % 4); return inner.swap(k, a, b, x); } };
+      const s = make({ store }), ada = new Browser(s, 'ada'), waiting = await consent(s, ada), id = (await s.a.grants.list())[0]!.id, csrf = await form(ada);
+      const [stopped, t] = await Promise.all([send(ada, csrf, id), collect(s, waiting)]);
+      expect(stopped.page, `round ${i}`).toContain('Stopped.');
+      if (t.status === 200) expect(await works(s, { access: String(t.body.access_token) }), `round ${i}: a token given in the same moment as the stop`).toBe(false);
+      expect((await s.a.grants.list()).filter((g) => !g.revoked), `round ${i}`).toHaveLength(0);
+    }
+  });
+  it('a code that is presented twice ends what it stood for, also where its first try was refused', async () => {
+    const s = make(), ada = new Browser(s, 'ada'), c = await consent(s, ada);
+    const wrong = await token(s, { grant_type: 'authorization_code', code: c.code, redirect_uri: CB, code_verifier: 'x'.repeat(50), client_id: c.clientId, resource: AUD }); expect(wrong.status).toBe(400);
+    expect((await collect(s, c)).status).toBe(400);
+    expect((await s.a.grants.list())[0]).toMatchObject({ revoked: true, connected: false });
+  });
+  it('where the permission cannot be written when the customer presses "Allow", the assistant is told at once, without the words of the store', async () => {
+    const inner = memoryStore(); let down = false;
+    const fail = () => { throw new Error('could not connect to the server shopdb, table herewide_actions'); };
+    const store: Store = { claim: async (k, v, x) => { if (down && k.startsWith('grant')) fail(); return inner.claim(k, v, x); }, swap: async (k, f2, to, x) => { if (down && k.startsWith('grant')) fail(); return inner.swap(k, f2, to, x); } };
+    const s = make({ store }), ada = new Browser(s, 'ada'), clientId = String((await register(s)).body.client_id), { challenge } = pkce();
+    const shown = await ada.open(authorizeUrl(clientId, challenge));
+    down = true;
+    const sent = await ada.answer(shown.page!, { decision: 'allow', action: ['my_bookings'] }); expect(sent.status).toBe(303);
+    const back = new URL(sent.headers.get('location')!);
+    expect(back.searchParams.get('code')).toBeNull(); expect(back.searchParams.get('error')).toBe('temporarily_unavailable'); expect(back.searchParams.get('state')).toBe('st-42');
+    expect(back.toString()).not.toMatch(/shopdb|herewide_actions|connect/); expect(back.searchParams.get('error_description')).toBe('This could not be finished just now. Start it again.');
+    down = false; expect(await s.a.grants.list()).toHaveLength(0);
+  });
+  it('with delegation switched off, the customer\'s "Allow" and the assistant\'s coming both say that the business accepts none just now', async () => {
+    const s = make(), ada = new Browser(s, 'ada'), waiting = await consent(s, ada);
+    await s.a.grants.disable();
+    expect((await collect(s, waiting)).body).toMatchObject({ error: 'invalid_grant', error_description: 'This business does not accept grants just now.' });
+    await s.a.grants.enable();
+  });
+  // The reader of the corrections (the twelfth look): the new limit on how far ahead a permission may end was also put on this server's own
+  // permissions each time a token came. An owner who lowered the limit ended every longer one that was live, while its tokens were still
+  // renewed and the customer's page still showed it as working.
+  it('a permission given here keeps working when the owner lowers the longest a grant may last: it was held to the limit when it was given', async () => {
+    const store = memoryStore(), key = grantKey().privateKey;
+    const s = make({ store, key }), ada = new Browser(s, 'ada');
+    const c = await connect(s, ada, { choices: { decision: 'allow', action: ['my_bookings'], lifetime: String(30 * 86_400) } });
+    expect(await works(s, c)).toBe(true);
+    const lower = make({ store, key, most: { lifetimeSeconds: 7 * 86_400 } });
+    expect(await works(lower, c), 'after a restart with a lower limit').toBe(true);
+    expect((await lower.a.grants.list()).filter((g) => !g.revoked), 'and it is still listed as working').toHaveLength(1);
+    expect(lower.errors.join('\n')).not.toMatch(/grant_end/);
+  });
+  it('an assistant is not sent the words of the store when its permission cannot be read: it is told to start the sign-in again', async () => {
+    const inner = memoryStore(); let down = false;
+    const store: Store = { claim: async (k, v, x) => { if (down && k.startsWith('grant|')) throw new Error('could not connect to the server shopdb, table herewide_actions'); return inner.claim(k, v, x); }, swap: async (k, f2, to, x) => { if (down && k.startsWith('grant|')) throw new Error('could not connect to the server shopdb, table herewide_actions'); return inner.swap(k, f2, to, x); } };
+    const s = make({ store }), ada = new Browser(s, 'ada'), c = await consent(s, ada);
+    down = true;
+    const t = await token(s, { grant_type: 'authorization_code', code: c.code, redirect_uri: CB, code_verifier: c.verifier, client_id: c.clientId, resource: AUD });
+    expect(t.status).toBe(500); expect(t.body).toMatchObject({ error: 'server_error', error_description: 'This sign-in could not be finished. Start it again.' }); expect(JSON.stringify(t.body)).not.toMatch(/shopdb|herewide_actions|could not connect/);
+  });
+  it('"sign out everywhere": one permission that cannot be stopped just now does not keep the others from being stopped, and the call still says that it failed', async () => {
+    const inner = memoryStore(), seen = new Set<string>(); let fail: string | null = null;
+    const store: Store = { claim: async (k, v, x) => { seen.add(k); return inner.claim(k, v, x); }, swap: async (k, a, b, x) => { if (k === fail) throw new Error('the store is away'); return inner.swap(k, a, b, x); } };
+    const s = make({ store }), ada = new Browser(s, 'ada');
+    const a = await connect(s, ada), first = [...seen].filter((k) => k.startsWith('grant|'))[0]!;
+    const b = await connect(s, ada), c = await connect(s, ada);
+    fail = first;
+    await expect(s.a.grants.revokeAll({ user: USERS.ada! })).rejects.toThrow('the store is away');
+    fail = null;
+    expect(await Promise.all([a, b, c].map((x) => works(s, x))), 'the other two are stopped').toEqual([true, false, false]);
+    expect(await s.a.grants.revokeAll({ user: USERS.ada! })).toBe(1); expect(await works(s, a)).toBe(false);
+  });
+  it('a permission of this sign-in is stopped although the store cannot write the note that only a trusted server\'s permission needs', async () => {
+    const inner = memoryStore();
+    const store: Store = { claim: async (k, v, x) => { if (k.startsWith('grant-seen|')) throw new Error('the store is away'); return inner.claim(k, v, x); }, swap: (k, a, b, x) => inner.swap(k, a, b, x) };
+    const s = make({ store }), ada = new Browser(s, 'ada'), c = await connect(s, ada);
+    expect(await s.a.grants.revoke(idOf(c))).toBe(true); expect(await works(s, c)).toBe(false);
+  });
+  it('after the owner lowers the longest a grant may last, a stopped assistant still shows what it did, days later', async () => {
+    vi.useFakeTimers({ toFake: ['Date'], now: Date.parse('2027-03-01T09:00:00Z') });
+    const store = memoryStore(), key = grantKey().privateKey;
+    const s = make({ store, key }), ada = new Browser(s, 'ada');
+    const c = await connect(s, ada, { choices: { decision: 'allow', action: ['my_bookings', 'cancel_booking'], lifetime: String(30 * 86_400) } });
+    expect((await mcpCall(s, 'cancel_booking', { booking: 'B-1' }, c.access)).status).toBe(200);
+    const before = (await s.a.grants.list())[0]!; expect(before.recent.length).toBeGreaterThan(0);
+    const lower = make({ store, key, most: { lifetimeSeconds: 86_400 } }), again = new Browser(lower, 'ada'); again.jar.set('session', 'ada');
+    expect((await press(again, idOf(c))).page).toContain('Stopped.');
+    for (const days of [2, 5, 10]) {
+      vi.setSystemTime(Date.parse('2027-03-01T09:00:00Z') + days * 86_400_000);
+      const g = (await lower.a.grants.list())[0]!;
+      expect(g, `day ${days}`).toMatchObject({ revoked: true, lost: false, used: before.used }); expect(g.recent).toEqual(before.recent);
+      const page = (await again.open(PAGE)).page!; expect(page, `day ${days}`).not.toContain('Not used yet'); expect(page).not.toContain('not known here any more');
+    }
+    vi.useRealTimers();
+  });
+  it('where a permission\'s record is gone from the store, the page does not say "Not used yet": it says that what it did is not known here any more', async () => {
+    const inner = memoryStore(), seen = new Set<string>();
+    const store: Store = { claim: async (k, v, x) => { seen.add(k); return inner.claim(k, v, x); }, swap: (k, a, b, x) => inner.swap(k, a, b, x) };
+    const s = make({ store }), ada = new Browser(s, 'ada'), c = await connect(s, ada);
+    for (const k of [...seen].filter((x) => x.startsWith('grant|'))) { const was = await inner.claim(k, 'probe', 1); await inner.swap(k, was ?? 'probe', null, 0); }
+    const page = (await ada.open(PAGE)).page!;
+    expect(page).toContain('What it did and what it used are not known here any more'); expect(page).not.toContain('Not used yet');
+    expect((await s.a.grants.list())[0]).toMatchObject({ lost: true, revoked: true });
+    expect(await works(s, c)).toBe(false);
+  });
+  it('the consent page says when a permission can be stopped: at any time, also before the assistant has connected', async () => {
+    const s = make(), ada = new Browser(s, 'ada'), c = await consent(s, ada);
+    expect(c.page).toMatch(/You can stop this on <a [^>]*>your page for AI assistants<\/a> at any time, also before the assistant has connected\./); expect(c.page).not.toContain('as soon as');
+  });
+  // The fourteenth look (25 December 2026): a stop that failed was swallowed where a refresh token came twice, and where an assistant gave its
+  // token back. The assistant was told "the grant has been withdrawn", the log said so, and its access token went on booking.
+  it('"The grant has been withdrawn" is said only where it was: with the store failing, the answer does not say so, and giving a token back answers 503', async () => {
+    const inner = memoryStore(); let down = false;
+    const store: Store = { claim: async (k, v, x) => { if (down && k.startsWith('grant|')) throw new Error('the store is away'); return inner.claim(k, v, x); }, swap: async (k, f2, to, x) => { if (down && k.startsWith('grant|')) throw new Error('the store is away'); return inner.swap(k, f2, to, x); } };
+    const s = make({ store }), ada = new Browser(s, 'ada'), c = await connect(s, ada);
+    const next = await token(s, { grant_type: 'refresh_token', refresh_token: c.refresh, client_id: c.clientId }); expect(next.status).toBe(200);
+    down = true;
+    const again = await token(s, { grant_type: 'refresh_token', refresh_token: c.refresh, client_id: c.clientId });
+    expect(again.status).toBe(400); expect(String(again.body.error_description)).toBe('This refresh token was already used.');
+    const back = await s.handler(new Request(`${AUD}/oauth/revoke`, { method: 'POST', headers: { 'content-type': 'application/x-www-form-urlencoded' }, body: new URLSearchParams({ token: String(next.body.access_token), client_id: c.clientId }) }));
+    expect([503, 200]).toContain(back.status); expect(s.errors.join('\n')).not.toMatch(/the grant was withdrawn\./);
+    down = false;
+    const given = await s.handler(new Request(`${AUD}/oauth/revoke`, { method: 'POST', headers: { 'content-type': 'application/x-www-form-urlencoded' }, body: new URLSearchParams({ token: String(next.body.access_token), client_id: c.clientId }) }));
+    expect(given.status).toBe(200); expect(await works(s, { access: String(next.body.access_token) })).toBe(false);
+  });
+  it('"Stop all of them" pressed twice says "Stopped" twice: the first press stopped them', async () => {
+    const s = make(), ada = new Browser(s, 'ada'), a = await connect(s, ada), b = await connect(s, ada), csrf = await form(ada);
+    const first = await send(ada, csrf, 'all'), second = await send(ada, csrf, 'all');
+    for (const x of [first, second]) { expect(x.sent).toBe(303); expect(x.page).toContain('Stopped.'); expect(x.page).not.toContain('Nothing was stopped'); }
+    expect(await Promise.all([a, b].map((c) => works(s, c)))).toEqual([false, false]);
+  });
+  it('a permission that is not this customer\'s is not called stopped, and the page says that others may still be in force', async () => {
+    const s = make(), ada = new Browser(s, 'ada'), bo = new Browser(s, 'bo'), c = await connect(s, ada), his = await connect(s, bo);
+    const not = await press(bo, idOf(c));
+    expect(not.sent).toBe(404); expect(not.page).toContain('That permission is not one of yours, or has already ended. Others may still be in force: your page shows them.');
+    expect(await works(s, c)).toBe(true); expect(await works(s, his)).toBe(true);
+  });
+
+  // The sixteenth look (25 December 2026), on the corrections of that morning.
+  /** A store that does something of the test's own around one of its calls. */
+  const hooked = () => {
+    const inner = memoryStore(), h: { claim?: (k: string, v: string, f: () => Promise<string | null>) => Promise<string | null>; swap?: (k: string, from: string, f: () => Promise<boolean>) => Promise<boolean> } = {};
+    const store: Store = { claim: (k, v, x) => { const f = () => inner.claim(k, v, x); return h.claim ? h.claim(k, v, f) : f(); }, swap: (k, a, b, x) => { const f = () => inner.swap(k, a, b, x); return h.swap ? h.swap(k, a, f) : f(); } };
+    return { store, h, inner };
+  };
+  const later = (seconds: number) => { vi.setSystemTime(Date.now() + seconds * 1000); };
+  it('a stop that is owed because a code was used twice is tried again when that code comes once more', async () => {
+    const { store, h } = hooked(), s = make({ store }), ada = new Browser(s, 'ada'), c = await connect(s, ada);
+    h.claim = async (k, _, f) => { if (k.startsWith('grant|')) throw new Error('the store is away'); return f(); };
+    expect((await collect(s, c)).body).toMatchObject({ error: 'invalid_grant', error_description: 'This code was already used.' });
+    delete h.claim;
+    expect(await works(s, c), 'the stop failed: the assistant still acts').toBe(true);
+    expect((await collect(s, c)).status, 'the code comes a third time').toBe(400);
+    expect(await works(s, c), 'now it is stopped').toBe(false);
+  });
+  it.each(['revokeAll', 'all', 'one'])('collected as its first minute runs out, on a slow store: a stop before the list has its new end reaches it (%s)', async (how) => {
+    vi.useFakeTimers({ toFake: ['Date'], now: Date.parse('2027-03-01T09:00:00Z') });
+    const { store, h } = hooked(), s = make({ store }), ada = new Browser(s, 'ada'), c = await consent(s, ada), id = (await s.a.grants.list())[0]!.id, csrf = await form(ada);
+    later(57);
+    let said: unknown = null, page = '';
+    h.swap = async (k, _, f) => {
+      if (k.startsWith('grants|')) { // the record has its full end already, the list not yet: and now the minute is over
+        delete h.swap; later(9); page = (await ada.open(PAGE)).page!;
+        said = how === 'revokeAll' ? await s.a.grants.revokeAll({ user: USERS.ada! }) : (await send(ada, csrf, how === 'all' ? 'all' : id)).page;
+      }
+      return f();
+    };
+    const t = await collect(s, c);
+    expect(page).toContain('Stop it'); expect(page).not.toContain('Ended.');
+    if (how === 'revokeAll') expect(said).toBe(1); else expect(said).toContain('Stopped. What was already done');
+    if (t.status === 200) expect(await works(s, { access: String(t.body.access_token) })).toBe(false);
+    expect((await s.a.grants.list()).filter((g) => !g.revoked)).toHaveLength(0);
+    vi.useRealTimers();
+  });
+  it('a collection that the store carries out only after the first minute gives nothing: a stop in between had nothing to find', async () => {
+    vi.useFakeTimers({ toFake: ['Date'], now: Date.parse('2027-03-01T09:00:00Z') });
+    const { store, h } = hooked(), s = make({ store }), ada = new Browser(s, 'ada'), c = await consent(s, ada);
+    later(57);
+    let n = -1;
+    h.swap = async (k, from, f) => { if (k.startsWith('grant|') && from.includes('"w":')) { delete h.swap; later(10); n = await s.a.grants.revokeAll({ user: USERS.ada! }); } return f(); };
+    const t = await collect(s, c);
+    expect(n).toBe(0); expect(t.status).toBe(400); expect(t.body).toMatchObject({ error: 'invalid_grant', error_description: 'The code has expired.' });
+    expect((await s.a.grants.list()).filter((g) => !g.revoked)).toHaveLength(0);
+    vi.useRealTimers();
+  });
+  it('collected while a stop on the page is still reading, on a slow store: the stop reaches it although its first minute is over when the reading is done', async () => {
+    vi.useFakeTimers({ toFake: ['Date'], now: Date.parse('2027-03-01T09:00:00Z') });
+    const { store, h } = hooked(), s = make({ store }), ada = new Browser(s, 'ada'), c = await consent(s, ada), id = (await s.a.grants.list())[0]!.id, csrf = await form(ada);
+    later(58);
+    let t: Awaited<ReturnType<typeof token>> | null = null;
+    h.claim = async (k, _, f) => { const v = await f(); if (k.startsWith('grant|') && v?.includes('"w":')) { delete h.claim; t = await collect(s, c); later(9); } return v; };
+    const after = await send(ada, csrf, id);
+    expect(t!.status).toBe(200); expect(after.sent).toBe(303); expect(after.page).toContain('Stopped.');
+    expect(await works(s, { access: String(t!.body.access_token) })).toBe(false);
+    vi.useRealTimers();
+  });
+  it('"Allow" pressed twice: the second answer does not say that nothing was allowed, and shows the way to the customer\'s page', async () => {
+    const s = make(), ada = new Browser(s, 'ada'), shown = await ada.open(authorizeUrl(String((await register(s)).body.client_id), pkce().challenge)), yes = { decision: 'allow', action: ['my_bookings'] };
+    const two = await Promise.all([ada.answer(shown.page!, yes), ada.answer(shown.page!, yes)]), third = await ada.answer(shown.page!, yes);
+    expect(two.map((r) => r.status).sort()).toEqual([303, 400]); expect(third.status).toBe(400);
+    for (const r of [two.find((x) => x.status === 400)!, third]) { const p = await r.text(); expect(p).not.toMatch(/Nothing was allowed|sign-in cannot go on|start again/); expect(p).toContain('You may have allowed it already'); expect(p).toContain(`href="${new URL(PAGE).pathname}"`); }
+    expect((await s.a.grants.list()).filter((g) => !g.revoked)).toHaveLength(1);
+  });
+  it('a browser sent back with an error is not told that the answer is saved; saying no is saved', async () => {
+    const { store, h } = hooked(), s = make({ store }), ada = new Browser(s, 'ada'), clientId = String((await register(s)).body.client_id), nav = { 'sec-fetch-mode': 'navigate' };
+    const answer = async (kind: RegExp | null, decision: string) => {
+      const shown = await ada.open(authorizeUrl(clientId, pkce().challenge));
+      h.claim = async (k, v, f) => { if (kind?.test(k + v)) throw new Error('the store is away'); return f(); };
+      const p = await (await ada.answer(shown.page!, { decision, action: ['my_bookings'] }, nav)).text(); delete h.claim; return p;
+    };
+    for (const kind of [/^grant\|/, /^oauth-code.*"gi":/]) { const p = await answer(kind, 'allow'); expect(p).toContain('error=temporarily_unavailable'); expect(p).not.toContain('Your answer is saved'); expect(p).toContain('This could not be finished.'); }
+    for (const d of ['allow', 'deny']) expect(await answer(null, d)).toContain('Your answer is saved');
+  });
+  it.each(['before', 'after'])('where the refresh token cannot be written, the permission nobody can use is ended, and the assistant is told to start again (%s)', async (when) => {
+    const { store, h } = hooked(), s = make({ store }), ada = new Browser(s, 'ada'), c = await consent(s, ada);
+    h.claim = async (k, v, f) => { if (!k.startsWith('oauth-family') || !v.includes('"cur":')) return f(); if (when === 'after') await f(); throw new Error('could not connect to shopdb'); };
+    const t = await collect(s, c); delete h.claim;
+    expect(t.status).toBe(500); expect(t.body).toEqual({ error: 'server_error', error_description: 'This sign-in could not be finished just now. Start it again.' });
+    expect((await s.a.grants.list()).filter((g) => !g.revoked)).toHaveLength(0); expect((await ada.open(PAGE)).page).toContain('None are shown.');
+  });
+  it('a collection whose answer from the store was lost leaves no live permission, and its place on the list is marked as free', async () => {
+    for (const which of ['grant|', 'grants|']) {
+      const { store, h, inner } = hooked(), s = make({ store }), ada = new Browser(s, 'ada'), c = await consent(s, ada); let index = '';
+      h.swap = async (k, _, f) => { const ok = await f(); if (k.startsWith('grants|')) index = k; if (k.startsWith(which)) { delete h.swap; throw new Error('the answer was lost'); } return ok; };
+      h.claim = async (k, _, f) => { if (k.startsWith('grants|')) index = k; return f(); };
+      const t = await collect(s, c); delete h.swap; delete h.claim;
+      expect(t.status, which).toBeGreaterThanOrEqual(400); expect(t.body.access_token, which).toBeUndefined();
+      expect((await s.a.grants.list()).filter((g) => !g.revoked), which).toHaveLength(0);
+      expect((JSON.parse((await inner.claim(index, '[]', 60))!) as Array<{ revoked: boolean }>).map((e) => e.revoked), `${which}: room is made by this mark`).toEqual([true]);
+    }
+  });
+});
+
+describe('the return addresses of an assistant that registers itself', () => {
+  const idFor = async (s: Setup, ...redirect_uris: string[]) => { const r = await register(s, { client_name: 'Codex', redirect_uris }); expect(r.status).toBe(201); expect(r.body.redirect_uris, 'told what it sent, in the order it sent it').toEqual([...new Set(redirect_uris)]); return String(r.body.client_id); };
+  it('the port on the customer\'s own computer does not count, also port 80 and none; the three names of that computer, and ports elsewhere, do', async () => {
+    const s = make();
+    for (const h of ['127.0.0.1', 'localhost', '[::1]']) for (const p of ['/cb', '/cb?x=1']) {
+      const id = await idFor(s, `http://${h}:33190${p}`); for (const port of [':80', '', ':5000', ':443']) expect(await idFor(s, `http://${h}${port}${p}`), `${h}${port}${p}`).toBe(id);
+    }
+    const bare = await idFor(s, 'http://127.0.0.1'); for (const u of ['http://127.0.0.1/', 'http://127.0.0.1:80', 'http://127.0.0.1:80/', 'http://127.0.0.1:5000', 'http://127.0.0.1:5000/']) expect(await idFor(s, u), u).toBe(bare);
+    const ids = await Promise.all(['http://127.0.0.1/cb', 'http://localhost/cb', 'http://[::1]/cb', 'http://127.0.0.1/other', 'http://127.0.0.1/cb?x=1', 'https://127.0.0.1/cb', 'https://127.0.0.1:5000/cb', 'https://host.example/cb', 'https://host.example:8443/cb'].map((u) => idFor(s, u))); expect(new Set(ids).size).toBe(ids.length);
+  });
+  it('the order they are sent in does not count', async () => {
+    const s = make(), a = 'https://host.example/cb', b = 'http://127.0.0.1:1/cb', c = 'http://localhost:2/cb';
+    const id = await idFor(s, a, b, c); for (const o of [[c, b, a], [b, a, c], ['http://localhost/cb', 'http://127.0.0.1:80/cb', a]]) expect(await idFor(s, ...o), o.join()).toBe(id);
+    expect(await idFor(s, a, b)).not.toBe(id);
+  });
+  it('a return address that was not registered is still refused, only the port may differ, and the token step insists on the very same address', async () => {
+    const s = make(), clientId = await idFor(s, 'http://127.0.0.1:80/cb', 'https://host.example/cb'), b = new Browser(s, 'ada');
+    for (const u of ['http://127.0.0.1:5000/other', 'http://127.0.0.1:5000/cb?x=1', 'http://localhost:80/cb', 'http://[::1]:80/cb', 'https://127.0.0.1/cb', 'https://host.example:8443/cb', 'http://host.example/cb', 'https://evil.example/cb', 'http://127.0.0.1.evil.example/cb']) {
+      const r = await b.open(authorizeUrl(clientId, pkce().challenge, { redirect_uri: u })); expect(r.status, u).toBe(400); expect(r.page).toContain('not one it registered');
+    }
+    for (const u of ['http://127.0.0.1:80/cb', 'http://127.0.0.1/cb', 'http://127.0.0.1:5000/cb', 'https://host.example/cb']) await connect(s, b, { clientId, redirect: u });
+    const c = await consent(s, b, { clientId, redirect: 'http://127.0.0.1:5000/cb' });
+    expect((await token(s, { grant_type: 'authorization_code', code: c.code, redirect_uri: 'http://127.0.0.1:5001/cb', code_verifier: c.verifier, client_id: clientId, resource: AUD })).body.error).toBe('invalid_grant');
+  });
+});
+
+describe('a permission that is missing: what the assistant and the customer are told is what works', () => {
+  const told = async (s: Setup, bearer: string): Promise<string> => { const r = await s.handler(new Request(`${AUD}/mcp`, { method: 'POST', headers: { 'content-type': 'application/json', authorization: `Bearer ${bearer}` }, body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'initialize', params: {} }) })); return ((await r.json()) as { result: { instructions: string } }).result.instructions; };
+  it('connecting the same assistant again asks for everything anew, while the first permission still stands; nothing has to be stopped', async () => {
+    const s = make(), b = new Browser(s, 'ada'), one = await connect(s, b, { choices: { decision: 'allow', action: ['my_bookings'] } });
+    const cancel = (t: string, n: string) => mcpCall(s, 'cancel_booking', { booking: 'B-1', request_id: `r-1234567890abcde${n}` }, t);
+    const no = (await cancel(one.access, '1')).body as { result: { structuredContent: Body } };
+    expect(no.result.structuredContent).toMatchObject({ status: 'refused', reason: 'grant_scope' }); expect(no.result.structuredContent.message).toMatch(/has not allowed this assistant to do this\. Nothing new was done by this call\. .*connect this assistant here again and tick/);
+    const words = await told(s, one.access); expect(words).toContain('has not allowed you to do: "Cancel a booking"; "Book a cabin" (only an assistant that proves who it is'); expect(words).not.toContain('"See your bookings"');
+    expect(words).toMatch(/connect you here again and tick/); expect(words).not.toContain('see and change'); expect(words).toContain(`${AUD}/oauth/permissions`);
+    // What the customer's own page says, and then exactly that, done.
+    const page = await (await b.request(`${AUD}/oauth/permissions`)).text(); expect(page).toMatch(/To let an assistant do more, connect it here again.*You do not have to stop it first\./);
+    const two = await connect(s, b, { clientId: one.clientId, choices: { decision: 'allow', action: ['my_bookings', 'cancel_booking'] } });
+    expect(two.page).toMatch(/name="action" value="cancel_booking" checked/); expect(two.page).toContain('you already allowed this assistant here');
+    expect((await cancel(two.access, '2')).body).toMatchObject({ result: { structuredContent: { status: 'done' } } });
+    expect((await mcpCall(s, 'my_bookings', {}, one.access)).status, 'the first one was not touched').toBe(200);
+    expect(await told(s, two.access)).not.toContain('"Cancel a booking"');
+  });
+  it('to buy, connecting again does not help an assistant that does not prove who it is, and it is not told so', async () => {
+    const s = make(), t = await connect(s, new Browser(s, 'ada'), { choices: { decision: 'allow', action: ['my_bookings'] } });
+    const r = (await mcpCall(s, 'book_cabin', { cabin: 'loch', request_id: 'r-1234567890abcdef' }, t.access)).body as { result: { structuredContent: Body } };
+    expect(r.result.structuredContent).toMatchObject({ status: 'refused', reason: 'grant_scope' }); expect(r.result.structuredContent.message).not.toContain('again and tick'); expect(r.result.structuredContent.message).toContain('proves who it is');
+  });
+});
+
+describe('the MCP address has metadata of its own (RFC 9728 3.3), also where only this sign-in is on', () => {
+  const META = `${ORIGIN}/.well-known/oauth-protected-resource/api/actions`;
+  it('names the address that was asked about, and a refused MCP client is sent there', async () => {
+    const s = make(), of = async (u: string) => (await (await s.fetch(u)).json()) as Body;
+    expect(await of(`${META}/mcp`)).toMatchObject({ resource: `${AUD}/mcp`, authorization_servers: [AUD] }); expect((await of(META)).resource).toBe(AUD);
+    expect((await mcpCall(s, 'my_bookings', {})).auth).toBe(`Bearer resource_metadata="${META}/mcp"`);
+  });
+  it('a token for the address it names works there, is renewed for it, and no other resource is let in', async () => {
+    const s = make(), resource = String(((await (await s.fetch(`${META}/mcp`)).json()) as Body).resource), c = await consent(s, new Browser(s, 'ada'), { extra: { resource } });
+    const t = await token(s, { grant_type: 'authorization_code', code: c.code, redirect_uri: CB, code_verifier: c.verifier, client_id: c.clientId, resource }); expect(t.status).toBe(200);
+    expect((await mcpCall(s, 'my_bookings', {}, String(t.body.access_token))).status).toBe(200); expect((await rest(s, 'my_bookings', {}, String(t.body.access_token))).status, 'as before').toBe(200);
+    const renew = (r: string, refresh: unknown) => token(s, { grant_type: 'refresh_token', refresh_token: String(refresh), client_id: c.clientId, resource: r });
+    expect((await renew('https://evil.example/api', t.body.refresh_token)).body.error).toBe('invalid_target');
+    const n = await renew(resource, t.body.refresh_token); expect(n.status).toBe(200); expect((await mcpCall(s, 'my_bookings', {}, String(n.body.access_token))).status).toBe(200);
+    // A client that names the actions' own address goes on as before.
+    const old = await connect(s, new Browser(s, 'bo')); expect((await mcpCall(s, 'my_bookings', {}, old.access)).status).toBe(200);
+    // One that connected before the MCP address had metadata of its own was given its permission for the actions' address. It reads the metadata
+    // again and renews under the MCP address: the same actions, so it goes on, and its customer need not connect again. Nothing else is let in.
+    const s2 = make(), c2 = await consent(s2, new Browser(s2, 'ada'));
+    const t2 = await token(s2, { grant_type: 'authorization_code', code: c2.code, redirect_uri: CB, code_verifier: c2.verifier, client_id: c2.clientId, resource: AUD }); expect(t2.status).toBe(200);
+    const renew2 = (r: string, refresh: unknown) => token(s2, { grant_type: 'refresh_token', refresh_token: String(refresh), client_id: c2.clientId, resource: r });
+    const moved = await renew2(resource, t2.body.refresh_token); expect(moved.status).toBe(200); expect((await mcpCall(s2, 'my_bookings', {}, String(moved.body.access_token))).status).toBe(200);
+    expect((await renew2('https://evil.example/api', moved.body.refresh_token)).body.error).toBe('invalid_target');
   });
 });

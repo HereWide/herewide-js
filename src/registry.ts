@@ -15,6 +15,9 @@ export async function onNpm(name: string, o: { registry?: string; fetchImpl?: ty
   } catch { return null; }
 }
 
+/** Said in a dry run, which sends nothing anywhere. */
+export const NPM_NOT_ASKED = 'Dry run: npm was not asked whether @herewide/sdk-mcp is there. A real run asks, and changes nothing for it when it is not.';
+
 /** What a person is told when a package their command needs is not on npm yet. One next step. */
 export const notOnNpm = (pkg: string, what: string, instead: string): string[] => [
   `${pkg} is not on npm yet, so HereWide cannot ${what} today. Nothing was changed.`,

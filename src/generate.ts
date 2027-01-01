@@ -7,7 +7,8 @@
  * Generated code uses openid-client (a maintained, certified relying-party library). It never
  * contains a client secret: secrets are read from the environment at run time.
  */
-import { readdirSync, readFileSync } from 'node:fs';
+import { readdirSync } from 'node:fs';
+import { readFileSync } from './your-bytes';
 import { oidcRecommendations } from '../vendor/sdk-server/index';
 
 export type Framework = 'next' | 'express';

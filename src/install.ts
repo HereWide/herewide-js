@@ -1,8 +1,10 @@
-import { existsSync, mkdirSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, readdirSync, rmSync } from 'node:fs';
+import { readFileSync, writeFileSync } from './your-bytes';
+import { relined } from './own-lines';
 import { dirname, relative, resolve } from 'node:path';
 import { detectProject } from './detect';
 import { originArg } from './origin';
-import { detectArchitecture, nuxtPluginFile, supportText } from './architecture';
+import { detectSite, headAt, nuxtPluginFile, supportText } from './architecture';
 import type { Check } from './verify';
 
 /**
@@ -42,18 +44,40 @@ export function detectTarget(dir: string): Target | null {
   }
   const rootRoute = find(['app/root']);
   if (rootRoute && /<\/head>/.test(readFileSync(resolve(root, rootRoute), 'utf8'))) return { kind: 'jsx-head', path: rootRoute };
-  for (const h of ['index.html', 'public/index.html', 'src/index.html', 'src/app.html']) if (existsSync(resolve(root, h))) return { kind: 'html', path: h };
-  return null;
+  const entries = ['index.html', 'public/index.html', 'src/index.html', 'src/app.html'].filter((h) => existsSync(resolve(root, h)));
+  // One that holds the line already is the one to update or to clean, whatever would be chosen today.
+  const has = entries.find((h) => { const s = readFileSync(resolve(root, h), 'utf8'); return stripInstall(s) !== s; });
+  if (has) return { kind: 'html', path: has };
+  if (!entries.length) return null;
+  // Otherwise the same choice as the whole installer's: never what a build wrote.
+  const { site, stop } = detectSite(root);
+  if (stop) return null;
+  const path = site?.placement === 'html' && site.files.length && !site.files.includes(entries[0]!) ? site.files[0]! : entries[0]!;
+  return { kind: 'html', path };
 }
+
+/**
+ * A folder as it is typed in a command, for people (and assistants) to copy. A name comes from the project, which may be somebody else's: one that holds
+ * what a terminal acts on inside double quotes ($(...), a backtick, a quote) is never put into a command.
+ */
+export const folderArg = (dir: string): string => (/^[\w./][\w./-]*$/.test(dir) ? dir : /[$`"\u201c-\u201f!]|\p{C}|\p{Zl}|\p{Zp}/u.test(dir) ? '<folder>' : `"${dir}"`);
+/** " --dir <folder>" for a command about this folder, or nothing where the command is run inside it. */
+export const dirArg = (dir: string): string => (dir && dir !== '.' ? ` --dir ${folderArg(dir)}` : '');
+/** The same name to read: nothing in it can move or hide what a terminal shows. */
+export const shown = (path: string): string => path.replace(/\p{C}|\p{Zl}|\p{Zp}/gu, '?');
 
 const NOT_PAGES = /^(node_modules|dist|build|out|coverage|vendor|storybook-static|playwright-report|test|tests|__tests__|e2e)$/i;
 /**
- * The other pages of a site made of separate HTML files: each is loaded on its own, so each needs the line. Complete pages only (a file without a closing head
- * is a fragment), never what a tool built or downloaded. An app with one HTML file has none.
+ * The other pages of a site made of separate HTML files: each is loaded on its own, so each needs the line. The same choice as the whole installer's
+ * (architecture.ts). `all`, for taking the line out: every complete page, emails and other projects too, because an earlier version may have put it there.
  */
-export function otherPages(dir: string, target: Target): string[] {
+export function otherPages(dir: string, target: Target, all = false): string[] {
   if (target.kind !== 'html' || !/(^|\/)index\.html$/.test(target.path)) return [];
   const root = resolve(dir);
+  if (!all) {
+    const { site } = detectSite(root);
+    return site?.placement === 'html' && site.files.includes(target.path) ? site.files.filter((p) => p !== target.path && /\.html?$/i.test(p)) : [];
+  }
   const found: string[] = [];
   const walk = (at: string, depth: number): void => {
     for (const e of readdirSync(at, { withFileTypes: true })) {
@@ -61,7 +85,8 @@ export function otherPages(dir: string, target: Target): string[] {
       const path = resolve(at, e.name);
       if (e.isDirectory()) { if (depth < 8 && !e.name.startsWith('.') && !NOT_PAGES.test(e.name)) walk(path, depth + 1); continue; }
       const name = relative(root, path).split('\\').join('/');
-      if (e.isFile() && /\.html?$/i.test(e.name) && name !== target.path && /<\/head>/i.test(readFileSync(path, 'utf8'))) found.push(name);
+      if (!e.isFile() || !/\.html?$/i.test(e.name) || name === target.path) continue;
+      if (/<\/head>/i.test(readFileSync(path, 'utf8'))) found.push(name);
     }
   };
   walk(dirname(resolve(root, target.path)), 0);
@@ -107,7 +132,7 @@ function plainNuxtPlugin(source: string): boolean {
 /** Remove a previous install (markers and the marked import). Pure. */
 export function stripInstall(source: string): string {
   const block = new RegExp(`[ \\t]*(?:\\{/\\*\\s*(?:herewide|actfor):start\\s*\\*/\\}|<!--\\s*(?:herewide|actfor):start\\s*-->)[\\s\\S]*?(?:\\{/\\*\\s*(?:herewide|actfor):end\\s*\\*/\\}|<!--\\s*(?:herewide|actfor):end\\s*-->)[ \\t]*\\r?\\n?`, 'g');
-  return source.replace(block, '').split(/\r?\n/).filter((l) => !/\/\/ (?:herewide|actfor):import/.test(l)).join(source.includes('\r\n') ? '\r\n' : '\n');
+  return relined(source.replace(block, ''), (l) => (/\/\/ (?:herewide|actfor):import/.test(l) ? null : l));
 }
 
 /** The file with the script added (any older install replaced). Pure; null when the file has no place to put it. */
@@ -122,7 +147,7 @@ export function applyInstall(source: string, kind: Target['kind'], o: InstallOpt
     return alone ? `${clean.slice(0, at)}  ${open}${nl}${ind}  ${what}${nl}${ind}  ${close}${nl}${ind}${clean.slice(at)}` : `${clean.slice(0, at)}${open}${what}${close}${clean.slice(at)}`;
   };
   if (kind === 'html') {
-    const at = clean.search(/<\/head>/i);
+    const at = headAt(clean);
     if (at < 0) return null;
     return put(at, `<!-- ${START} -->`, htmlSnippet(o), `<!-- ${END} -->`);
   }
@@ -180,7 +205,7 @@ export function install(dir: string, o: InstallOptions | null, remove: boolean, 
   if (after === null) return { code: 1, lines: [`${target.path}: no ${target.kind === 'html' ? '</head>' : target.kind === 'next-pages' ? '</Head>' : '</body>'} found, so nothing was changed. Add this yourself:`, '', `  ${htmlSnippet(o!)}`] };
   const name = relative(resolve(dir), file).split('\\').join('/');
   // Every page of a site made of separate HTML files. Done before the summary, so that the summary is true.
-  const others = otherPages(dir, target).flatMap((p) => {
+  const others = otherPages(dir, target, remove).flatMap((p) => {
     const at = resolve(dir, p);
     const was = readFileSync(at, 'utf8');
     const is = remove ? stripInstall(was) : applyInstall(was, 'html', o!);
@@ -199,13 +224,13 @@ export function install(dir: string, o: InstallOptions | null, remove: boolean, 
     lines.push('', 'Next:');
     lines.push(`  1. Add your site's domain to the project in the HereWide dashboard (Settings), or events are refused, and switch on the products you want there (analytics, consent, session replay, surveys, error tracking): the script runs whichever are on.`);
     lines.push(`  2. If your site sends a Content-Security-Policy, allow ${o!.origin} in script-src and connect-src.`);
-    const dirArg = dir && dir !== '.' ? ` --dir ${JSON.stringify(dir)}` : '';
-    lines.push(`  3. Deploy (or run your dev server), open a page, and check it: herewide doctor --project-key ${o!.projectKey} --site-url <your site>${dirArg}${originArg(o!.origin)} (with HEREWIDE_API_KEY set, doctor also confirms the page view arrived)`);
-    lines.push(`  To take it out again: herewide install --remove${dirArg}${originArg(o!.origin)}`);
+    lines.push(`  3. Deploy (or run your dev server), open a page, and check it: herewide doctor --project-key ${o!.projectKey} --site-url <your site>${dirArg(dir)}${originArg(o!.origin)} (with HEREWIDE_API_KEY set, doctor also confirms the page view arrived)`);
+    lines.push(`  To take it out again: herewide install --remove${dirArg(dir)}${originArg(o!.origin)}`);
   }
   return { code: 0, lines };
 }
 
+export const NO_KEY = 'No project key: pass --project-key';
 /** `herewide doctor`: a read-only check of an install. Changes nothing anywhere. */
 export async function doctor(input: { dir: string; projectKey?: string; origin: string; siteUrl?: string; /** An address the website accepts, when the command knows one (from the owner's approval). */ allowedHost?: string; apiKey?: string; fetcher?: typeof fetch; /** Files `herewide install` recorded: checked first, so every architecture it supports is found. */ files?: string[]; /** Straight after installing: the site itself is not published with the line yet, which is the next step and not a fault. */ justInstalled?: boolean }): Promise<Check[]> {
   const f = input.fetcher ?? fetch;
@@ -216,8 +241,9 @@ export async function doctor(input: { dir: string; projectKey?: string; origin: 
   let scriptInstalled = false;
   let byCode = false; // added by the site's own code after the page loads (behind its consent, or a Nuxt plugin), so it is not in the page's HTML
   let external = false;
-  const arch = detectArchitecture(input.dir);
+  const { site: arch, stop } = detectSite(input.dir);
   if (arch) add('info', `Site: ${arch.name} (${supportText(arch.support)})`);
+  else if (stop?.kind === 'projects' && stop.folders.length) add('info', `This folder holds several projects: ${stop.folders.map((p) => p.dir).join(', ')}. Check one with --dir <folder>`);
   else if (d.framework) add('info', `Project: ${d.framework.name} (${d.framework.support === 'run-tested' ? 'tested by running a real build' : d.framework.support === 'file-tested' ? 'tested on example projects' : 'manual set-up'})`);
   for (const e of d.existing) add('info', `${e.name}: ${e.advice}`);
   let key = input.projectKey;
@@ -240,7 +266,7 @@ export async function doctor(input: { dir: string; projectKey?: string; origin: 
     } else add('warn', `${at.path}: no HereWide script found (run herewide install, or ignore if you add it another way)`);
   } else add('info', 'No Next.js layout or HTML entry file in this folder');
   if (!key) {
-    add('fail', 'No project key: pass --project-key');
+    add('fail', NO_KEY);
     return checks;
   }
   try {

@@ -1,4 +1,5 @@
-import { existsSync, readFileSync, readdirSync } from 'node:fs';
+import { existsSync, readdirSync } from 'node:fs';
+import { readFileSync } from './your-bytes';
 import { resolve } from 'node:path';
 import { WEBHOOK_PATH } from './add';
 import type { Check } from './verify';

@@ -8,7 +8,8 @@
  * Files are either MANAGED (must equal what we generate, or we refuse to touch them) or OWNED (written once, then the
  * developer's: later runs leave them alone). A file we did not generate is never overwritten.
  */
-import { existsSync, readFileSync } from 'node:fs';
+import { existsSync } from 'node:fs';
+import { readFileSync } from './your-bytes';
 import { resolve } from 'node:path';
 
 export const FEATURES = ['order-status', 'returns', 'booking-change', 'subscription', 'account-area'] as const;

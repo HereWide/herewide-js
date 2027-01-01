@@ -135,5 +135,35 @@ export function inputShape(input: StandardSchema | JsonSchema): InputShape {
   // { cabin: { type: 'string' } } is short for an object whose properties are all required unless they have a default or say optional.
   const whole = isObj(input) && (input.type === 'object' || 'properties' in input) ? { type: 'object', additionalProperties: false, ...input } : { type: 'object', properties: input, required: Object.keys(input), additionalProperties: false };
   assertCheckable(whole);
-  return { json: whole, check: async (value) => { const p = problemsOf(whole, value ?? {}); return p.length ? { ok: false, problems: p.slice(0, 20) } : { ok: true, value: value === undefined || value === null ? {} : (value as Record<string, unknown>) }; } };
+  defaultsFit(whole, 'input');
+  return { json: whole, check: async (value) => { const p = problemsOf(whole, value ?? {}); return p.length ? { ok: false, problems: p.slice(0, 20) } : { ok: true, value: filled(whole, value === undefined || value === null ? {} : value) as Record<string, unknown> }; } };
+}
+
+/** A declared default stands in for a field that was left out, as it does with a Zod schema: leaving it out and writing it out are then one request, not two,
+ *  and your code is given the value either way. In objects, in the items of a list, and in a default that is itself put in. Only where the schema says
+ *  `default`; nothing else is changed. */
+function filled(schema: unknown, value: unknown): unknown {
+  if (!isObj(schema)) return value;
+  if (Array.isArray(value)) {
+    if (!isObj(schema.items)) return value;
+    let list: unknown[] | null = null;
+    value.forEach((v, n) => { const f = filled(schema.items, v); if (f !== v) { list ??= [...value]; list[n] = f; } });
+    return list ?? value;
+  }
+  if (!isObj(schema.properties) || !isObj(value)) return value;
+  let out: Record<string, unknown> | null = null;
+  for (const [k, s] of Object.entries(schema.properties)) {
+    if (!isObj(s)) continue;
+    const had = Object.hasOwn(value, k) && value[k] !== undefined;
+    const v = had ? filled(s, value[k]) : 'default' in s ? filled(s, JSON.parse(JSON.stringify(s.default ?? null)) as unknown) : undefined;
+    if (had ? v !== value[k] : v !== undefined) { out ??= { ...value }; out[k] = v; }
+  }
+  return out ?? value;
+}
+/** A default must fit its own schema: your code would be given it unchecked. Said when the action is defined, not when a customer's request comes in. */
+function defaultsFit(s: unknown, at: string): void {
+  if (!isObj(s)) return;
+  if ('default' in s) { const p = problemsOf(s as JsonSchema, s.default); if (p.length) throw new Error(`${at}: its default does not fit its own schema (${p[0]!.message}).`); }
+  if (isObj(s.properties)) for (const [k, v] of Object.entries(s.properties)) defaultsFit(v, `${at}.${k}`);
+  if (isObj(s.items)) defaultsFit(s.items, `${at}[]`);
 }

@@ -2,7 +2,8 @@
  * The business's own name and sentence, from what its site already says (the page title and description, Next.js metadata, else package.json), for
  * createActions({ business }): AI assistants are told whose tools they are connected to. A suggestion the developer sees and can change.
  */
-import { existsSync, readFileSync } from 'node:fs';
+import { existsSync } from 'node:fs';
+import { readFileSync } from './your-bytes';
 import { join } from 'node:path';
 
 const PAGES = ['index.html', 'public/index.html', 'src/index.html', 'views/index.html', 'templates/index.html', 'static/index.html', 'src/app.html', 'src/pages/index.astro', 'src/layouts/Layout.astro', 'src/layouts/BaseLayout.astro', 'templates/base.html', 'resources/views/welcome.blade.php', 'resources/views/layouts/app.blade.php', 'app/views/layouts/application.html.erb'];

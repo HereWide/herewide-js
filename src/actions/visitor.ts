@@ -4,7 +4,7 @@
  *   <script defer src="https://herewide.com/herewide.js" data-project="pk_…" data-visitor-cookie></script>
  *
  *   import { reportOutcome, visitorFrom } from 'herewide/actions';
- *   await reportOutcome({ type: 'enquiry_submitted', idempotencyKey: enquiry.id, attribution: { visitorId: visitorFrom(request) } });
+ *   await reportOutcome({ type: 'enquiry_submitted', idempotencyKey: `enquiry-${enquiry.id}`, attribution: { visitorId: visitorFrom(request) } });
  *
  * The cookie (hw_vid) holds the id only while the visitor's consent allows analytics; the script removes it when consent is withdrawn. HereWide's server
  * also checks the consent it recorded before tying an outcome to the visit, so a stale or copied id ties nothing. This reads a random id and nothing else:

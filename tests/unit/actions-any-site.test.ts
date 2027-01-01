@@ -115,10 +115,11 @@ describe('an app in any other language', () => {
     expect(one).toMatchObject({ status: 'done', result: { ref: 'H-1' } }); expect(two).toMatchObject({ result: { ref: 'H-1' }, already_done: true }); expect(a.hires()).toBe(1);
     expect(a.asked.every((x) => x.endsWith('no key'))).toBe(true);
   });
-  it('check says it is ready, a sensitive read offered to everybody is refused, and remove leaves nothing', async () => {
+  it('check finds nothing to put right in the files and says what it could not check, a sensitive read offered to everybody is refused, and remove leaves nothing', async () => {
     const a = await app(); const d = at({ 'go.mod': 'module x\n' }); await actionsInit({ dir: d, from: `${a.url}/openapi.json` }, said().out);
     const c = said(); expect(await actionsCheck({ dir: d, url: 'http://127.0.0.1:9' }, c.out, {})).toBe(0);
-    expect(c.text()).toMatch(/Result: ready[\s\S]*actions serve/); expect(c.text()).not.toMatch(/HEREWIDE_PROJECT_KEY/);
+    // Nothing answers at the address given: since 25 December 2026 that is said, and "ready" is not (it was said of files alone, with nothing seen running).
+    expect(c.text()).toMatch(/Result: nothing to put right was found in the files\. Not checked: the running app[\s\S]*actions serve/); expect(c.text()).not.toMatch(/Result: ready/); expect(c.text()).not.toMatch(/HEREWIDE_PROJECT_KEY/);
     const p = proposal(d); p.operations.bikes.sensitive = ['personal data']; writeFileSync(join(d, 'herewide.actions.json'), JSON.stringify(p));
     const refused = await serve(d); expect(refused.code).toBe(1); expect(refused.text()).toMatch(/bikes: looks sensitive/);
     await actionsInit({ dir: d, from: `${a.url}/openapi.json`, force: true }, said().out);

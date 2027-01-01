@@ -24,6 +24,19 @@ export function registrationOf(id: string): Registration | null {
     return { name: v[0] as string | null, redirectUris: v.slice(1) as string[] };
   } catch { return null; }
 }
+/** A name with somebody in it, such as "Ada's assistant" or an address: whose assistant it is stays with you. */
+const OF_SOMEBODY = /['’‘`´]s?(?![\p{L}\p{N}])|\b(?:my|mine|our)\b|@|\d{6}/iu;
+/** The name such an assistant gives itself, as a name for counting: "api:codex", which HereWide shows as a name nobody checked. Any other: as it is. */
+export function countedName(agent: string, client: string | undefined): string {
+  const said = client === undefined ? null : registrationOf(client);
+  const name = (OF_SOMEBODY.test(said?.name ?? '') ? '' : said?.name ?? '').toLowerCase().replace(/[^a-z0-9_.:/-]+/g, '-').replace(/^[^a-z0-9]+|-+$/g, '').slice(0, 100);
+  return said === null ? agent : `api:${name || 'unnamed'}`;
+}
+/** The same name for your rules in HereWide: the one the customer saw when they allowed it, whatever a request says about itself. Null: it gave none. */
+export function ruledName(agent: string, client: string | null): string | null {
+  const name = countedName(URL.canParse(agent) && /^https?:/i.test(agent) ? new URL(agent).host : agent, client ?? undefined).replace(/^api:/, '');
+  return name === 'unnamed' ? null : name;
+}
 /** The short name of such an assistant, for lists and records. Any other ID as it is. */
 export const shortId = (id: string): string => ID.exec(id)?.[1] ?? id;
 

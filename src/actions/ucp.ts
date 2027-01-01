@@ -56,6 +56,7 @@ import { NotDone, type Actions, type Caller, type Outcome, type Payment } from '
 import type { Store } from './store';
 import { deliver, intersect, NegotiationFailure, platformReader, signingKeyFrom, signWebhook, type PlatformProfile, type UcpPlatform, type UcpSigningKey } from './ucp-platform';
 import { noEndSlash } from './paths';
+import { quiet } from './quiet';
 
 export type { UcpPlatform, UcpSigningKey } from './ucp-platform';
 
@@ -78,6 +79,10 @@ const MOST_LINES = 20;
 const MOST_LOOKUP = 50;
 const ORDER_SECONDS = 90 * 86_400;
 const ID = /^[A-Za-z0-9][A-Za-z0-9_.:/-]{0,127}$/;
+/** A try of Complete older than this is no longer on its way to the order action: it is being carried out there, or its server stopped. */
+const TRY_MS = 120_000;
+/** Within this time the order action still knows an earlier try of the same request (it remembers them for a day or longer). */
+const KNOWN_MS = 23 * 3_600_000;
 const SANDBOX = { success: 'success_token', decline: 'fail_token' } as const;
 
 export type UcpAddress = UcpPostalAddress;
@@ -146,7 +151,11 @@ export interface UcpHandlers {
   /** Tells the platform that placed an order how it stands now (a signed order webhook). False when there is nobody to tell. */ orderUpdated(reference: string): Promise<boolean>;
 }
 
-interface Session { v: 1; id: string; owner: string | null; status: CheckoutStatus; currency: string; doc: StoredCheckout; key?: string }
+interface Session { v: 1; id: string; owner: string | null; status: CheckoutStatus; currency: string; doc: StoredCheckout; key?: string;
+  /** While it is being completed: who the Complete was for (a hash of the caller, or of the customer's permission). The order is that caller's: a Complete by
+   *  anybody else is answered from this record and never reaches the order action. */ by?: string;
+  /** The tries of Complete that may have placed the order, or still may: one that is under way or was cut off, and '?' for those that ended without anybody
+   *  being able to say. The checkout is changed or cancelled again only when none is left. */ tries?: Array<[id: string, at: number]> }
 interface OrderRecord { v: 1; checkout: string; owner: string | null; webhookUrl: string | null; version: WireVersion; origin: string }
 interface Ctx { version: WireVersion; active: string[]; platform: PlatformProfile | null; origin: string }
 
@@ -249,6 +258,8 @@ export function ucpHandlers(actions: Actions<unknown>, kept: { store: Store; sco
   const failure = (st: number, code: string, content: string, headers: Record<string, string> = {}) => json(st, { code, content }, headers);
   const refusedAll = (c: Ctx, m: UcpMessage) => send(c, 200, { ucp: { version: UCP_VERSION, status: 'error' }, messages: [m] });
   const notFound = (c: Ctx, content: string) => send(c, 200, { ucp: { ...envelope(c), status: 'error' }, messages: [{ type: 'error', code: 'not_found', severity: 'unrecoverable', content }] });
+  /** The buyer's page of an order. The order stands: an address that is not there at once (async) or not one is never waited for, and the terms are named instead. */
+  const pageOf = (ref: string): string => { try { const page: unknown = o.orderUrl(ref); quiet(page); return new URL(page as string).href; } catch { return o.links.termsOfService; } };
   const chosen = (doc: StoredCheckout): UcpOrder['fulfilment'] => {
     const d = selectedDestination(doc);
     const g = doc.fulfillment?.methods[0]?.groups?.[0];
@@ -270,7 +281,7 @@ export function ucpHandlers(actions: Actions<unknown>, kept: { store: Store; sco
     const granted = g ? { grantToken: g } : {};
     let proven: { name: string } | null = null;
     try { proven = (await o.agents?.(r)) ?? null; } catch (e) {
-      return (e as Error | null)?.name === 'BadSignature' ? failure(401, 'signature_invalid', 'The signature on this request does not hold. Nothing was done.') : failure(503, 'unavailable', 'It could not be checked who is calling. Nothing was done.', { 'retry-after': '5' });
+      return (e as Error | null)?.name === 'BadSignature' ? failure(401, 'signature_invalid', 'The signature on this request does not hold. Nothing new was done by this call.') : failure(503, 'unavailable', 'It could not be checked who is calling. Nothing new was done by this call.', { 'retry-after': '5' });
     }
     if (proven?.name) return { via: 'ucp', agent: proven.name, identity: 'verified', user: null, ...granted };
     const profile = /profile="([^"]{1,500})"/.exec(r.headers.get('ucp-agent') ?? '')?.[1];
@@ -278,6 +289,11 @@ export function ucpHandlers(actions: Actions<unknown>, kept: { store: Store; sco
     try { named = profile ? new URL(profile).hostname : null; } catch { named = null; }
     return { via: 'ucp', agent: named, identity: named ? 'declared' : 'unknown', user: null, ...granted };
   }
+  /** One caller to the order action, as it tells them apart: the customer's permission (whichever of its tokens came), or else the agent. */
+  const sentBy = (c: Caller & { grantToken?: string }): string => {
+    const p = c.grantToken ? (JSON.parse(Buffer.from(c.grantToken.split('.')[1]!, 'base64url').toString('utf8')) as Json) : null; // read by grantToken() before
+    return createHash('sha256').update(JSON.stringify(p ? ['grant', p.iss, p.jti] : ['agent', c.identity, c.agent])).digest('base64url');
+  };
   const mine = (owner: string | null, c: Caller) => owner === null || (c.identity === 'verified' && c.agent === owner);
 
   /** The release and capabilities of this request (overview: Request-Time Validation, then the intersection). */
@@ -307,13 +323,13 @@ export function ucpHandlers(actions: Actions<unknown>, kept: { store: Store; sco
     let cur = currency;
     for (const l of input.lines) {
       let asked: unknown;
-      try { asked = o.price.input({ id: l.itemId, quantity: l.quantity }); } catch { unknownItems.push(l.itemId); continue; }
+      try { asked = await o.price.input({ id: l.itemId, quantity: l.quantity }); } catch { unknownItems.push(l.itemId); continue; }
       const out: Outcome = await actions.call(price.name, asked, who_);
       if (out.status === 'unavailable') return failure(503, 'unavailable', out.message, { 'retry-after': '5' });
       if (out.status === 'refused' && out.reason !== 'declined') return failure(403, out.reason, out.message);
       if (out.status !== 'done') { unknownItems.push(l.itemId); continue; }
       let p: UcpPrice | null = null;
-      try { p = o.price.read(out.result); } catch { p = null; }
+      try { p = await o.price.read(out.result); } catch { p = null; }
       if (!p || typeof p.title !== 'string' || !p.title || !Number.isSafeInteger(p.unitPriceMinor) || p.unitPriceMinor < 0 || typeof p.currency !== 'string' || !/^[A-Z]{3}$/.test(p.currency)) { unknownItems.push(l.itemId); continue; }
       if (cur !== null && p.currency !== cur) { unknownItems.push(l.itemId); notes.push({ type: 'warning', code: 'currency_mismatch', content: `${l.itemId} is sold in ${p.currency}, not ${cur}.` }); continue; }
       cur = p.currency;
@@ -325,11 +341,11 @@ export function ucpHandlers(actions: Actions<unknown>, kept: { store: Store; sco
     if (delivering && input.destination && shipping.length && cur !== null) {
       let asked: unknown;
       let ok = true;
-      try { asked = o.fulfilment!.input({ destination: input.destination, lines: shipping.map((l) => ({ id: l.itemId, quantity: l.quantity })), currency: cur }); } catch { ok = false; }
+      try { asked = await o.fulfilment!.input({ destination: input.destination, lines: shipping.map((l) => ({ id: l.itemId, quantity: l.quantity })), currency: cur }); } catch { ok = false; }
       const out: Outcome | null = ok ? await actions.call(fulfil!.name, asked, who_) : null;
       if (out?.status === 'unavailable') return failure(503, 'unavailable', out.message, { 'retry-after': '5' });
       let got: ReturnType<NonNullable<UcpOptions['fulfilment']>['read']> = null;
-      if (out?.status === 'done') { try { got = o.fulfilment!.read(out.result); } catch { got = null; } }
+      if (out?.status === 'done') { try { got = await o.fulfilment!.read(out.result); } catch { got = null; } }
       options = (Array.isArray(got) ? got : []).filter((x) => isObj(x) && typeof x.id === 'string' && ID.test(x.id) && typeof x.title === 'string' && x.title.length > 0 && Number.isSafeInteger(x.amountMinor) && x.amountMinor >= 0).slice(0, 10)
         .map((x) => ({ id: x.id, title: x.title.slice(0, 200), amountMinor: x.amountMinor, ...(typeof x.carrier === 'string' ? { carrier: x.carrier.slice(0, 100) } : {}) }));
     }
@@ -345,7 +361,7 @@ export function ucpHandlers(actions: Actions<unknown>, kept: { store: Store; sco
     if (!doc.messages.some((m) => m.type === 'error') && (!doc.needs_delivery || deliveryChosen(doc))) {
       let asked: unknown;
       let problem: string | null = null;
-      try { asked = o.order.input(orderOf('', cur, doc)); } catch (e) { problem = e instanceof NotDone ? e.message : 'This business cannot take this order through UCP.'; }
+      try { asked = await o.order.input(orderOf('', cur, doc)); } catch (e) { problem = e instanceof NotDone ? e.message : 'This business cannot take this order through UCP.'; }
       if (problem === null) {
         const checked = await order.shape.check(asked);
         if (!checked.ok) problem = `Needed before this can be ordered: ${checked.problems.map((x) => `${x.path} ${x.message}`).join('; ')}.`;
@@ -384,11 +400,11 @@ export function ucpHandlers(actions: Actions<unknown>, kept: { store: Store; sco
 
   async function orderUpdate(ref: string, c: Caller): Promise<UcpOrderUpdate | null | 'unavailable'> {
     let asked: unknown;
-    try { asked = o.orders!.input(ref); } catch { return null; }
+    try { asked = await o.orders!.input(ref); } catch { return null; }
     const out = await actions.call(status!.name, asked, c);
     if (out.status === 'unavailable') return 'unavailable';
     if (out.status !== 'done') return null;
-    try { return o.orders!.read(out.result); } catch { return null; }
+    try { return await o.orders!.read(out.result); } catch { return null; }
   }
 
   /** The full order entity (order capability): the checkout as completed, and what the business's order-status action says now. */
@@ -410,8 +426,7 @@ export function ucpHandlers(actions: Actions<unknown>, kept: { store: Store; sco
     }
     const ship = chosen(doc);
     const shippable = doc.fulfillment?.methods[0]?.line_item_ids ?? [];
-    let url: string;
-    try { url = new URL(o.orderUrl(ref)).href; } catch { url = o.links.termsOfService; }
+    const url = pageOf(ref);
     return {
       id: ref, checkout_id: s.id, permalink_url: url,
       line_items: doc.line_items.map((l) => {
@@ -431,7 +446,7 @@ export function ucpHandlers(actions: Actions<unknown>, kept: { store: Store; sco
     if (!signing || !rec.webhookUrl) return false;
     const body = responseTo(rec.version, { ucp: { version: UCP_VERSION, status: 'success', capabilities: { [ORDER]: [{ version: UCP_VERSION }] } }, ...entity });
     const w = signWebhook(rec.webhookUrl, body, profileUrlFor(rec.origin, rec.version), signing);
-    void deliver(w, get, (r) => o.orders?.onWebhook?.({ reference: ref, ...r }));
+    void deliver(w, get, (r) => { try { quiet(o.orders?.onWebhook?.({ reference: ref, ...r })); } catch { /* a log that fails changes nothing */ } });
     return true;
   }
 
@@ -469,12 +484,12 @@ export function ucpHandlers(actions: Actions<unknown>, kept: { store: Store; sco
   }
   async function ask(name: string, input: () => unknown, readIt: (r: unknown) => unknown, who_: Caller): Promise<CatalogueItem[] | Response> {
     let asked: unknown;
-    try { asked = input(); } catch { return []; }
+    try { asked = await input(); } catch { return []; }
     const out = await actions.call(name, asked, who_);
     if (out.status === 'unavailable') return failure(503, 'unavailable', out.message, { 'retry-after': '5' });
     if (out.status === 'refused' && out.reason !== 'declined') return failure(403, out.reason, out.message);
     if (out.status !== 'done') return [];
-    try { return items(readIt(out.result)); } catch { return []; }
+    try { return items(await readIt(out.result)); } catch { return []; }
   }
   async function catalogue(c: Ctx, who_: Caller, op: string, body: Json): Promise<Response> {
     if (op === 'search') {
@@ -519,19 +534,48 @@ export function ucpHandlers(actions: Actions<unknown>, kept: { store: Store; sco
     try { pay = completionPayment(got.value); } catch (e) { return failure(400, 'invalid', (e as Error).message); }
     if (!pay) return failure(400, 'invalid', 'payment.instruments with the chosen instrument is required to complete.');
     if (!handlerIds.has(pay.instrument.handler_id)) return failure(400, 'invalid', `handler_id ${pay.instrument.handler_id.slice(0, 60)} is not a payment handler this business accepts.`);
-    // One checkout, one request id, whatever the platform sends next time: a retry with a new Idempotency-Key never becomes a second order.
-    const key = s.key ?? r.headers.get('idempotency-key') ?? s.id;
-    if (s.status !== 'complete_in_progress' || s.key !== key) {
-      const next = await save(raw, { ...s, status: 'complete_in_progress', key });
-      if (!next) return failure(409, 'conflict', 'The checkout changed while this request ran. Read it again and retry.');
-      raw = next;
-      s = { ...s, status: 'complete_in_progress', key };
+    // One checkout, one request id and one caller, whatever the platform sends next time: a retry with a new Idempotency-Key, another UCP-Agent or without the
+    // customer's token never becomes a second order. Written on the checkout before the order action is asked, with this try. Until 25 December 2026 only the
+    // id was, and the order action takes the same id from another caller for another request (found by an independent reader: two bookings).
+    const by = sentBy(who_);
+    const me = randomId('try_');
+    const began = Date.now();
+    for (let i = 0; ; i += 1) {
+      if (s.status === 'complete_in_progress' && s.by !== undefined && s.by !== by) return send(c, 200, render(c, s, [{ type: 'error', code: 'invalid_state', severity: 'recoverable', path: '$.status', content: 'This checkout was sent to be completed before, by another caller or under another permission, and that may have placed the order. Nothing new was done by this call. Send it as it was sent the first time to hear what came of it.' }]));
+      const next: Session = { ...s, status: 'complete_in_progress', key: s.key ?? r.headers.get('idempotency-key') ?? s.id, by, tries: [...(s.tries ?? []), [me, began]] };
+      const to = await save(raw, next);
+      if (to) { raw = to; s = next; break; }
+      const now = await load(s.id);
+      if (now?.s.status === 'completed') return send(c, 200, render(c, now.s));
+      if (now?.s.status !== 'complete_in_progress' || i >= 20) return failure(409, 'conflict', 'The checkout changed while this request ran. Read it again and retry.');
+      ({ raw, s } = now); // another Complete of it at the same moment
     }
-    const back = async (st: CheckoutStatus, messages: UcpMessage[], keep: UcpMessage[] = []): Promise<Response> => {
-      const final: Session = { ...s, status: st, doc: { ...s.doc, messages: [...s.doc.messages.filter((m) => m.code !== 'outcome_unknown'), ...keep] } };
-      const saved = await save(raw, final).catch(() => null);
-      if (!saved) { const now = await load(s.id); return send(c, 200, now ? render(c, now.s) : render(c, final, messages)); }
-      return send(c, 200, render(c, final, messages));
+    const key = s.key!;
+    const ordered = s.doc;
+    /**
+     * This try is over. 'over': it placed nothing. 'looked': the same, and the order action has no earlier try of this request either. 'unsure': nobody can
+     * say. 'stands': it was carried out before, and its number is not known here.
+     * The checkout goes to `st` only when no other try may have placed the order; until then it stays in progress, and no message says more than is known.
+     */
+    const back = async (st: CheckoutStatus, messages: UcpMessage[], keep: UcpMessage[] = [], how: 'over' | 'looked' | 'unsure' | 'stands' = 'over', placed: Partial<StoredCheckout> | null = null): Promise<Response> => {
+      for (let i = 0; ; i += 1) {
+        const others = (s.tries ?? []).filter(([id, at]) => id !== me && !(how === 'looked' && Date.now() - at < KNOWN_MS && (id === '?' || Date.now() - at > TRY_MS)));
+        const settled = s.doc.messages.filter((m) => m.code !== 'outcome_unknown');
+        let final: Session;
+        let said = messages;
+        if (placed) final = { ...s, status: st, tries: undefined, doc: { ...ordered, ...placed, messages: ordered.messages.filter((m) => m.code !== 'outcome_unknown') } };
+        else if (how === 'unsure' || how === 'stands') final = { ...s, status: st, tries: [...others.filter(([id]) => id !== '?'), ['?', how === 'stands' ? 0 : others.find(([id]) => id === '?')?.[1] ?? began]], doc: { ...s.doc, messages: [...settled, ...keep] } };
+        else if (others.length) {
+          final = { ...s, status: 'complete_in_progress', tries: others };
+          said = [...messages, ...keep].map((m) => ({ ...m, content: m.content.replace(/nothing was (charged and nothing was )?ordered/i, '$& by this call').replace(' Update the checkout to see the price now.', '') }));
+          if (settled.length === s.doc.messages.length) said.push({ type: 'error', code: 'outcome_unknown', severity: 'recoverable', content: 'An earlier try to complete this checkout may have placed the order. Send exactly the same request again in a moment.' });
+        } else final = { ...s, status: st, tries: undefined, ...(st === 'complete_in_progress' ? {} : { by: undefined }), doc: { ...s.doc, messages: [...settled, ...keep] } };
+        if (await save(raw, final).catch(() => null)) return send(c, 200, render(c, final, said));
+        const now = await load(s.id);
+        if (!now) return send(c, 200, render(c, final, said));
+        if (now.s.status === 'completed' || i >= 20 || (!placed && !now.s.tries?.some(([id]) => id === me))) return send(c, 200, placed ? render(c, now.s.status === 'completed' ? now.s : final) : render(c, now.s));
+        ({ raw, s } = now);
+      }
     };
     // The payment step: the credential goes to the provider for this handler and nowhere else (not the order action, the store, an event or a log).
     const provider = providers.get(pay.instrument.handler_id);
@@ -554,30 +598,28 @@ export function ucpHandlers(actions: Actions<unknown>, kept: { store: Store; sco
       return { ...unread, provider: provider!.name, reference: redact(decided.reference.slice(0, 120)), status: 'authorised', amountMinor: total, currency: s.currency, sandbox: provider!.sandbox };
     };
     let asked: unknown;
-    try { asked = o.order.input(orderOf(s.id, s.currency, s.doc)); } catch (e) { return back('incomplete', [], [{ type: 'error', code: 'invalid', severity: 'recoverable', content: e instanceof NotDone ? e.message : 'This business cannot take this order through UCP.' }]); }
+    try { asked = await o.order.input(orderOf(s.id, s.currency, s.doc)); } catch (e) { return back('incomplete', [], [{ type: 'error', code: 'invalid', severity: 'recoverable', content: e instanceof NotDone ? e.message : 'This business cannot take this order through UCP.' }]); }
     const out = await actions.call(order.name, asked, { ...who_, idempotencyKey: key, expect: { amountMinor: total, currency: s.currency }, payment: provider ? take : unread });
     switch (out.status) {
       case 'done': {
         const id = (out.reference ?? `ord_${s.id.slice(4)}`).slice(0, 120);
-        let url: string;
-        try { url = new URL(o.orderUrl(id)).href; } catch { url = o.links.termsOfService; }
-        s = { ...s, doc: { ...s.doc, order: { id, permalink_url: url }, payment: { instruments: [{ ...pay.instrument, selected: true }] } } };
-        const res = await back('completed', []);
+        const placed = { order: { id, permalink_url: pageOf(id) }, payment: { instruments: [{ ...pay.instrument, selected: true }] } };
+        const res = await back('completed', [], [], 'over', placed);
         if (status && ID.test(id)) {
           const rec: OrderRecord = { v: 1, checkout: s.id, owner: who_.identity === 'verified' ? who_.agent : null, webhookUrl: c.active.includes(ORDER) ? c.platform?.webhookUrl ?? null : null, version: c.version, origin: c.origin };
           // The first record of an order stays: a repeat of the same Complete never changes who may read it.
           const first = await store.claim(slot('o', id), JSON.stringify(rec), ORDER_SECONDS).catch(() => 'kept');
-          if (first === null && rec.webhookUrl) notify(id, rec, orderEntity(id, { ...s, status: 'completed' }, (await orderUpdate(id, who_).catch(() => null)) as UcpOrderUpdate | null));
+          if (first === null && rec.webhookUrl) notify(id, rec, orderEntity(id, { ...s, status: 'completed', doc: { ...ordered, ...placed } }, (await orderUpdate(id, who_).catch(() => null)) as UcpOrderUpdate | null));
         }
         return res;
       }
       case 'waiting': return back('complete_in_progress', [{ type: 'info', code: 'approval_required', content: out.message }]);
-      case 'unknown': return back('complete_in_progress', [], [{ type: 'error', code: 'outcome_unknown', severity: 'recoverable', content: out.message }]);
-      case 'unavailable': { await save(raw, { ...s, status: 'ready_for_complete' }).catch(() => null); return failure(503, 'unavailable', out.message, { 'retry-after': '5' }); }
-      case 'refused': return out.reason === 'price_changed'
-        ? back('incomplete', [], [{ type: 'error', code: 'price_changed', severity: 'recoverable', content: `${out.message} Update the checkout to see the price now.` }])
+      case 'unknown': return back('complete_in_progress', [], [{ type: 'error', code: 'outcome_unknown', severity: 'recoverable', content: out.message }], 'unsure');
+      case 'unavailable': { await back('ready_for_complete', []).catch(() => null); return failure(503, 'unavailable', out.message, { 'retry-after': '5' }); }
+      case 'refused': return out.reason === 'already_done' ? back('complete_in_progress', [], [{ type: 'error', code: 'outcome_unknown', severity: 'recoverable', content: out.message }], 'stands') : out.reason === 'price_changed'
+        ? back('incomplete', [], [{ type: 'error', code: 'price_changed', severity: 'recoverable', content: `${out.message} Update the checkout to see the price now.` }], 'looked')
         : back('ready_for_complete', [{ type: 'error', code: out.reason, severity: out.reason === 'declined' || out.reason === 'agent_blocked' ? 'unrecoverable' : 'recoverable', content: out.message }]);
-      case 'failed': return unpaid !== null ? back('ready_for_complete', [{ type: 'error', code: 'payment_failed', severity: 'recoverable', content: unpaid }]) : back('incomplete', [], [{ type: 'error', code: 'not_done', severity: 'recoverable', content: out.message }]);
+      case 'failed': return unpaid !== null ? back('ready_for_complete', [{ type: 'error', code: 'payment_failed', severity: 'recoverable', content: unpaid }], [], 'looked') : back('incomplete', [], [{ type: 'error', code: 'not_done', severity: 'recoverable', content: out.message }], 'looked');
       case 'invalid': return back('ready_for_complete', [{ type: 'error', code: 'invalid', severity: 'recoverable', content: out.message }]);
     }
   }
@@ -679,7 +721,11 @@ export function ucpHandlers(actions: Actions<unknown>, kept: { store: Store; sco
     }
   };
   const handler: Handler = async (r) => {
-    try { return await route(r); } catch { return failure(503, 'unavailable', 'This could not be done just now. Nothing was ordered. Try again in a moment.', { 'retry-after': '5' }); }
+    try { return await route(r); } catch {
+      // What failed may be the store straight after the order was placed, or on the repeat of one that stands: nobody is told that nothing was ordered.
+      const completing = /\/complete\/*(\?|$)/.test(r.url);
+      return failure(503, 'unavailable', completing ? 'This could not be answered just now. Whether this or an earlier try placed the order is not known here. Send exactly the same request again in a moment.' : 'This could not be done just now. Nothing was ordered by this call. Try again in a moment.', { 'retry-after': '5' });
+    }
   };
   return { GET: handler, POST: handler, PUT: handler, handler, profile, orderUpdated };
 }

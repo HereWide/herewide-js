@@ -75,7 +75,7 @@ describe('herewide actions try, against the generated file served for real', () 
     // The generated file, given this repository's Actions in place of the installed package.
     (globalThis as Record<string, unknown>).__herewideActions = library;
     const src = actionsSource({ ts: false, next: false, spec: { relPath: './openapi.json', ops: operationsOf(SPEC).ops } })
-      .replace(/^import \{ createActions, fromOpenAPI \} from 'herewide\/actions';$/m, 'const { createActions, fromOpenAPI } = globalThis.__herewideActions;')
+      .replace(/^import \{ createActions as herewideCreate, fromOpenAPI \} from 'herewide\/actions';$/m, 'const { createActions: herewideCreate, fromOpenAPI } = globalThis.__herewideActions;')
       .replace("process.env.API_BASE_URL ?? 'http://localhost:3000'", "'http://127.0.0.1:1'");
     writeFileSync(join(d, 'herewide-actions.mjs'), src);
     const printed: string[] = [];

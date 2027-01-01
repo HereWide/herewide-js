@@ -1,5 +1,6 @@
 /** How a TypeScript project's files name each other: './shop', './shop.js' (what Node itself needs) or './shop.ts'. Read from the code as text; nothing is run. */
-import { existsSync, readdirSync, readFileSync } from 'node:fs';
+import { existsSync, readdirSync } from 'node:fs';
+import { readFileSync } from './your-bytes';
 import { dirname, join } from 'node:path';
 
 const RELATIVE = /(?:from|import)\s*\(?\s*['"]\.{1,2}\/[^'"]*?(\.[jt]s)?['"]/g;

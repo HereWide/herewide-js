@@ -2,7 +2,7 @@ import { createInterface } from 'node:readline';
 import { doctor } from './install';
 import { installSite, removeSite } from './site-install';
 import { parseProductList } from './products';
-import { readManifest } from './manifest';
+import { readManifest, stampVersions } from './manifest';
 import { parseProducts, setup } from './setup';
 import { resolveOrigin, setting, VERSION } from './origin';
 
@@ -29,7 +29,7 @@ export const TOOLS = [
   {
     name: 'herewide_install_script',
     description: 'Install (or remove) HereWide on any website, as `herewide install` does: detects the architecture, makes the smallest change for the chosen products (default measurement) with the version wired from the build, and records it in .herewide/install.json; remove restores exactly what was recorded. Dry run unless apply is true.',
-    inputSchema: { type: 'object', required: ['project_key'], properties: { dir: { type: 'string' }, project_key: { type: 'string' }, products: { type: 'string', description: 'Comma-separated: measurement, forms, errors, commerce, mcp (or all)' }, remove: { type: 'boolean' }, apply: { type: 'boolean', description: 'Write the change (default false: only report what would change)' } } },
+    inputSchema: { type: 'object', required: ['project_key'], properties: { dir: { type: 'string' }, project_key: { type: 'string' }, products: { type: 'string', description: 'Comma-separated: measurement, forms, errors, commerce, mcp (or all of these). Not here: assistants (customers\' own AI assistants), which needs the owner\'s choices: run npx herewide install --products assistants --dry-run in a terminal' }, remove: { type: 'boolean' }, apply: { type: 'boolean', description: 'Write the change (default false: only report what would change)' } } },
   },
   {
     name: 'herewide_setup',
@@ -43,7 +43,7 @@ export const TOOLS = [
   },
   {
     name: 'herewide_snippet',
-    description: 'A ready-to-paste, secret-free code snippet for one integration task (identify, conversion, operation_step, flag, survey, replay_masking, log, trace_otlp, ai_record, release, email_send, email_batch). Read-only.',
+    description: 'A ready-to-paste, secret-free code snippet for one integration task (action: something AI agents may do on the site, over REST, MCP and WebMCP; identify, conversion, operation_step, flag, survey, replay_masking, log, trace_otlp, mcp_instrument, ai_record, release, email_send, email_batch). Read-only.',
     inputSchema: { type: 'object', required: ['task'], properties: { task: { type: 'string' }, project_key: { type: 'string' } } },
   },
   {
@@ -137,10 +137,19 @@ export async function callTool(called: string, args: Json): Promise<{ text: stri
     const asked = typeof args.products === 'string' ? args.products : undefined;
     const products = parseProductList(asked);
     if (typeof products === 'string') return { text: products, isError: true };
+    // What a customer's assistant may do is the owner's choice, made at the terminal: never by a tool call, and never quietly as part of "all".
+    const own = products.indexOf('assistants');
+    if (own >= 0) {
+      products.splice(own, 1);
+      const how = `Customers' own AI assistants are not ${args.remove === true ? 'taken out' : 'set up'} from here. Run in the project: npx herewide ${args.remove === true ? 'remove' : 'install'} --products assistants --dry-run`;
+      if (!products.length) return { text: `${how}. Nothing was changed.`, isError: true };
+      lines.push(`${how}.`);
+    }
     // offline: an approval that waits for the owner's browser belongs in the person's own terminal (herewide install), not in a tool call.
     const code = args.remove === true
       ? await removeSite({ dir, origin: ORIGIN(), products: asked ? products : undefined, dryRun: !apply, out: (l) => lines.push(l), offline: true })
       : await installSite({ dir, origin: ORIGIN(), projectKey: key, products, dryRun: !apply, out: (l) => lines.push(l), verify: false, offline: true });
+    if (apply && args.remove !== true && code === 0) stampVersions(dir, VERSION, (readManifest(dir)?.products ?? []).filter((p) => p !== 'assistants'));
     return { text: [...lines, ...(apply ? [] : ['(dry run: call again with apply: true to write)'])].join('\n'), isError: code !== 0 };
   }
   if (name === 'herewide_setup') {
@@ -187,7 +196,7 @@ export async function callTool(called: string, args: Json): Promise<{ text: stri
 export async function handleMessage(msg: Json): Promise<Json | null> {
   const id = msg.id as string | number | undefined;
   const reply = (result: Json) => ({ jsonrpc: '2.0', id, result });
-  if (msg.method === 'initialize') return reply({ protocolVersion: PROTOCOL, capabilities: { tools: {} }, serverInfo: { name: 'herewide', version: VERSION }, instructions: 'Install and check HereWide in this project, read what it found, and carry out improvements the person planned. Write tools are dry runs unless apply is true.' });
+  if (msg.method === 'initialize') return reply({ protocolVersion: PROTOCOL, capabilities: { tools: {} }, serverInfo: { name: 'herewide', version: VERSION }, instructions: 'Install and check HereWide in this project, read what it found, and carry out improvements the person planned. Write tools are dry runs unless apply is true. To let AI agents use what the site already does (look things up, book, order), run in the project: npx herewide actions init --dry-run, then npx herewide actions check; for customers\' own AI assistants on a site where customers sign in: npx herewide install --products assistants --dry-run. The owner decides what is offered. npx herewide status says where the installation stands and what is next.' });
   if (msg.method === 'notifications/initialized' || id === undefined) return null;
   if (msg.method === 'ping') return reply({});
   if (msg.method === 'tools/list') return reply({ tools: TOOLS as unknown as Json[] });

@@ -1,4 +1,5 @@
-import { readFileSync, statSync } from 'node:fs';
+import { statSync } from 'node:fs';
+import { readFileSync } from './your-bytes';
 import { crawlEventsFromLog } from '../vendor/sdk-server/index';
 
 const MAX_BYTES = 200 * 1024 * 1024;

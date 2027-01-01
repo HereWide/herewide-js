@@ -168,6 +168,8 @@ describe('fromOpenAPI: only what is named, and only to whom it is given', () => 
     expect(await (await s.http.GET(new Request('https://inn.example/api/actions/webmcp.js'))).text()).not.toMatch(/export_guests/);
     expect((await s.mcp('tools/list', {}, { 'x-proof': 'good' })).result.tools.map((t: Body) => t.name)).not.toContain('export_guests');
     expect((await s.mcp('tools/call', { name: 'export_guests', arguments: {} }, { 'x-proof': 'good' })).error.message).toMatch(/Unknown tool/);
+    // A name that is no text was a 500 with nothing in it (found by the attack of 25 December 2026).
+    for (const name of [{ toString: 1, valueOf: 1 }, 7, null, ['x']]) expect((await s.mcp('tools/call', { name, arguments: {} }, { 'x-proof': 'good' })).error.message).toMatch(/Unknown tool/);
     expect(await s.rest('export_guests', {}, { 'x-proof': 'good' })).toMatchObject({ status: 404 });
     expect(JSON.stringify(s.ucp!.profile('https://inn.example'))).not.toMatch(/export|cancel|enquir/);
     expect(s.api.calls.filter((c) => c.path.startsWith('/admin'))).toHaveLength(0);
@@ -413,7 +415,7 @@ describe('one permission and transaction model, whatever the interface', () => {
     expect(Object.keys(books[0]!).sort()).toEqual(Object.keys(books[1]!).sort());
     // And through MCP, with the same id: the same order again.
     const viaMcp = await s.mcp('tools/call', { name: 'book_room', arguments: { ...night('sea', '2027-06-04'), request_id: K } }, { 'x-proof': 'good' });
-    expect(viaMcp.result.structuredContent).toEqual({ status: 'done', reference: 'B-1001', result: expect.any(Object), already_done: true, total: { amount_minor: 14000, currency: 'GBP', text: '£140.00' } });
+    expect(viaMcp.result.structuredContent).toEqual({ status: 'done', reference: 'B-1001', result: expect.any(Object), already_done: true, done_at: expect.any(String), note: expect.stringContaining('Whether it still stands is not known here'), total: { amount_minor: 14000, currency: 'GBP', text: '£140.00' } });
     expect(s.api.bookings()).toHaveLength(1);
   });
 
@@ -898,5 +900,32 @@ describe('money last: the payment provider is asked only when everything else ha
     expect(s.api.bookings()).toHaveLength(0);
     expect((await with_('tok_secret_123')).body.status).toBe('completed'); expect(s.api.bookings()).toHaveLength(1);
     expect(JSON.stringify([s.events, s.errors])).not.toMatch(/tok_/);
+  });
+});
+
+// 25 December 2026, found by the sixteenth independent reader: what run gives back was read with care for a change and not for a read.
+describe('a read over HTTP, and what its function gives back', () => {
+  const later = () => new Promise<never>((_, no) => { setTimeout(() => no(new Error('failed later')), 5); });
+  const read = async (gives: () => unknown) => {
+    const errors: string[] = [], ended: string[] = [], seen = (e: unknown) => { ended.push(String((e as Error)?.message ?? e)); };
+    const a = createActions({ standalone: true, onError: (e) => { errors.push((e as Error).message); } });
+    a.define({ name: 'orders', description: 'Lists orders.', risk: 'read', access: 'public', input: {}, run: () => gives() as never });
+    process.on('unhandledRejection', seen);
+    try {
+      const r = await a.http('/api/actions').handler(new Request('https://inn.example/api/actions/orders', { method: 'POST', headers: { 'content-type': 'application/json' }, body: '{}' }));
+      const body = (await r.json()) as Body; await sleep(40); return { status: r.status, body, errors, ended };
+    } finally { process.off('unhandledRejection', seen); }
+  };
+  it('a promise inside the result is left out and said, and ends nothing; a number as reference is text', async () => {
+    const r = await read(() => ({ reference: 42, result: { open: 2, rows: later() } }));
+    expect(r).toMatchObject({ status: 200, body: { status: 'done', reference: '42', result: { open: 2 } }, ended: [] }); expect(r.body.result).not.toHaveProperty('rows'); expect(r.errors.join()).toMatch(/run gave back a promise inside its result/);
+    expect(await read(() => ({ reference: later(), result: [1] }))).toMatchObject({ status: 200, body: { status: 'done', result: [1] }, ended: [] });
+  });
+  it('a result that cannot be read at all is answered as that, never as done with nothing: the result itself a promise, a BigInt, a circle, a field that throws', async () => {
+    const circle: Body = {}; circle.x = circle;
+    for (const [what, gives, line] of [['a promise', () => ({ result: later() }), /a promise as its result/], ['a BigInt', () => ({ result: { n: 1n } }), /BigInt/], ['a circle', () => ({ result: circle }), /circular/], ['a getter', () => ({ get result(): never { throw new Error('not loaded'); } }), /not loaded/]] as const) {
+      const r = await read(gives); expect(r, what).toMatchObject({ status: 409, body: { status: 'failed', message: 'This could not be read just now.' }, ended: [] }); expect(r.errors.join(), what).toMatch(line);
+    }
+    expect(await read(() => undefined), 'nothing given back is nothing to read').toMatchObject({ status: 200, body: { status: 'done' }, errors: [] });
   });
 });

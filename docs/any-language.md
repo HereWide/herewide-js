@@ -4,9 +4,9 @@ Python, PHP, Ruby, .NET, Java, Go: if your app has an OpenAPI 3 description, AI 
 
 ```bash
 # your app is running, then:
-npx herewide actions init --from http://localhost:8000/openapi.json   # an address, or a file
-npx herewide actions serve
-npx herewide actions try http://localhost:4100/api/actions
+npx herewide@next actions init --from http://localhost:8000/openapi.json   # an address, or a file
+npx herewide@next actions serve
+npx herewide@next actions try http://localhost:4100/api/actions
 ```
 
 `init` writes two files: `herewide.actions.json`, which you review, and `herewide.openapi.json`, a copy of your description. Reads that anybody may already call are offered. Everything your description protects, and everything that changes something, is offered to nobody until you give it an `access`.
@@ -26,7 +26,7 @@ Tested on a running FastAPI app. The others are where each tool documents its de
 
 ## On your website
 
-Run `npx herewide actions serve` beside your app and pass its path on, for example in nginx:
+Run `npx herewide@next actions serve` beside your app and pass its path on, for example in nginx:
 
 ```nginx
 location /api/actions { proxy_pass http://127.0.0.1:4100; proxy_set_header Host $host; }

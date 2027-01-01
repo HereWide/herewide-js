@@ -8,6 +8,7 @@
  */
 import { createPrivateKey, createPublicKey, randomBytes, type KeyObject } from 'node:crypto';
 import { contentDigest, signMessage, WEBHOOK_COMPONENTS } from '../vendor/core/ucp/message-signatures';
+import { quiet } from './quiet';
 
 type Json = Record<string, unknown>;
 const isObj = (v: unknown): v is Json => typeof v === 'object' && v !== null && !Array.isArray(v);
@@ -159,8 +160,8 @@ export function deliver(w: SignedWebhook, get: typeof fetch, told: (r: { webhook
     const attempt = async (n: number): Promise<void> => {
       let ok = false;
       try { const r = await get(w.url, { method: 'POST', headers: w.headers, body: w.body, redirect: 'error', signal: AbortSignal.timeout(8000) }); ok = r.status >= 200 && r.status < 300; } catch { ok = false; }
-      if (ok) { try { told({ webhookId: w.id, status: 'delivered', attempts: n + 1 }); } catch { /* the listener's own problem */ } done(); return; }
-      if (n >= retries.length) { try { told({ webhookId: w.id, status: 'failed', attempts: n + 1 }); } catch { /* the listener's own problem */ } done(); return; }
+      if (ok) { try { quiet(told({ webhookId: w.id, status: 'delivered', attempts: n + 1 })); } catch { /* the listener's own problem */ } done(); return; }
+      if (n >= retries.length) { try { quiet(told({ webhookId: w.id, status: 'failed', attempts: n + 1 })); } catch { /* the listener's own problem */ } done(); return; }
       const t = setTimeout(() => void attempt(n + 1), retries[n]);
       (t as { unref?: () => void }).unref?.();
     };

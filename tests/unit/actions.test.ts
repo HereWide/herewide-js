@@ -118,7 +118,7 @@ describe('never twice, never without an answer', () => {
     const s = shop();
     const one = () => s.rest('book_cabin', NIGHT, { 'idempotency-key': 'r-1' });
     expect((await one()).body).toEqual({ status: 'done', reference: 'B-1', result: NIGHT, total: { amount_minor: 12000, currency: 'GBP', text: '£120.00' } });
-    expect((await one()).body).toEqual({ status: 'done', reference: 'B-1', result: NIGHT, already_done: true, total: { amount_minor: 12000, currency: 'GBP', text: '£120.00' } });
+    expect((await one()).body).toEqual({ status: 'done', reference: 'B-1', result: NIGHT, already_done: true, done_at: expect.any(String), note: expect.stringContaining('Whether it still stands is not known here'), total: { amount_minor: 12000, currency: 'GBP', text: '£120.00' } });
     expect((await s.rest('book_cabin', { ...NIGHT, cabin: 'glen' }, { 'idempotency-key': 'r-1' })).body).toMatchObject({ status: 'refused', reason: 'idempotency_conflict' });
     expect(s.made).toHaveLength(1);
   });
@@ -128,7 +128,7 @@ describe('never twice, never without an answer', () => {
     const all = await Promise.all(Array.from({ length: 20 }, () => s.rest('book_cabin', NIGHT)));
     expect(new Set(all.map((x) => x.body.reference))).toEqual(new Set(['B-1'])); expect(s.made).toHaveLength(1);
     const restarted = shop(h);
-    expect((await restarted.rest('book_cabin', NIGHT)).body).toEqual({ status: 'done', reference: 'B-1', already_done: true }); // the number of the first time, from HereWide
+    expect((await restarted.rest('book_cabin', NIGHT)).body).toEqual({ status: 'done', reference: 'B-1', already_done: true, note: expect.stringContaining('Whether it still stands is not known here') }); // the number of the first time, from HereWide: when it was done is not known to this server
     expect(restarted.made).toEqual([]);
   });
 
@@ -164,7 +164,7 @@ describe('never twice, never without an answer', () => {
 
   it('a refusal by the business stops it, with a sentence the agent can pass on', async () => {
     const s = shop(herewide({ blocked: ['ShopBot'] }));
-    expect(await s.rest('book_cabin', NIGHT)).toEqual({ status: 403, body: { status: 'refused', reason: 'agent_blocked', message: 'This business does not accept requests from this assistant.' } });
+    expect(await s.rest('book_cabin', NIGHT)).toEqual({ status: 403, body: { status: 'refused', reason: 'agent_blocked', message: 'This business has turned this assistant away. Only the business can let it in again; its customers can still do this themselves on its website.' } });
     expect(s.made).toEqual([]);
   });
 

@@ -282,6 +282,56 @@ describe('routes found in code: what cannot be shown to be public is not propose
     expect(routes['/api/area']!.sensitive.some((x) => x.startsWith('behind sign-in middleware') && x.includes('requireSignIn'))).toBe(true);
   });
 
+  it('Express: loading a visitor\'s session is no gate, a check of your own is, and what cannot be followed stays private; HereWide\'s own lines change none of it', () => {
+    const shop = (own: string[]) => fresh({
+      'package.json': JSON.stringify({ name: 'deli', type: 'module', dependencies: { express: '^5.2.1', 'express-session': '^1.18.0', passport: '^0.7.0' } }),
+      'server.mjs': [
+        "import express from 'express';", "import session from 'express-session';", "import passport from 'passport';", "import { orders } from '@deli/orders';", ...own.slice(0, 1),
+        'const app = express();', "app.use(session({ secret: process.env.S, cookie: { maxAge: day(1) } }));", 'app.use(passport.initialize());', 'app.use(passport.session());', ...own.slice(1),
+        "app.get('/api/menu', (req, res) => res.json([]));", "app.get('/api/mine', (req, res) => res.json(of(req.user)));", "app.get('/api/orders', orders);",
+        "app.use('/api/till', session({ secret: 'x' }), till);", 'app.use(vip);', "app.get('/api/club', (req, res) => res.json([]));", '',
+      ].join('\n'),
+    });
+    const found = (dir: string) => Object.fromEntries(discover(dir).routes.map((r) => [r.path, r.sensitive.map((x) => x.replace(/:\d+\)/, ')'))]));
+    const plain = found(shop([]));
+    expect(plain).toEqual({ '/api/menu': [], '/api/mine': ['reads who is signed in'], '/api/orders': ['personal data', 'behind sign-in middleware (server.mjs)'], '/api/club': ['behind sign-in middleware (server.mjs)'] });
+    expect(found(shop(["import { listener as herewideActions } from './herewide-actions.mjs'; // herewide:actions", 'app.use(herewideActions); // herewide:actions']))).toEqual(plain);
+  });
+
+  it('Express: a function that never learns who is asking is no sign-in check, and anything that might is still one', () => {
+    const found = (front: string, more = '') => { const r = discover(fresh({ 'package.json': JSON.stringify({ name: 'deli', type: 'module', dependencies: { express: '^5.2.1' } }), 'server.mjs': `import express from 'express';\nimport { gate } from './gate.mjs';\n${more}\nconst app = express();\napp.use(${front});\napp.get('/api/menu', (req, res) => res.json([]));\n` })).routes[0]!; return r.sensitive.length === 0; };
+    const open = [
+      "(req, res, next) => { res.set({ 'content-security-policy': \"default-src 'none'\", 'x-frame-options': 'DENY' }); next(); }",
+      "function (request, response, done) { response.setHeader('access-control-allow-headers', 'authorization, cookie'); /* no user here */ return done(); }",
+      "(req, res, next) => { const from = req.get('origin'); if (req.method === 'POST' && from && new URL(from).host !== req.headers.host) return res.status(403).send('Not from this shop.'); next(); }",
+      "(req, res, next) => { if (!req.secure) return res.redirect(308, `https://${req.headers['host']}${req.url}`); next(); }",
+      "(req, res, next) => { res.locals.nonce = randomBytes(16).toString('hex'); next(); }",
+    ];
+    for (const f of open) expect(found(f), f).toBe(true);
+    expect(found('headers', "const headers = (req, res, next) => { res.vary('origin'); next(); };")).toBe(true); expect(found("'/api', headers", "function headers(req, res, next) { res.vary('origin'); next(); }")).toBe(true);
+    const gates = [
+      '(req, res, next) => { if (!req.user) return res.status(401).end(); next(); }', "(req, res, next) => { if (!req.get('authorization')) return res.status(401).end(); next(); }", "(req, res, next) => { if (!req.headers.cookie) return res.redirect('/x'); next(); }",
+      '(req, res, next) => { if (!known(req)) return res.status(403).end(); next(); }', '(req, res, next) => { if (!known()) return res.status(403).end(); next(); }', '(req, res, next) => { if (req.ip !== HOME) return res.status(403).end(); next(); }',
+      '(req, res, next) => { if (!res.locals.who) return res.status(403).end(); next(); }', '(req, res, next) => { check(res); next(); }', '(req, res, next) => { gate(req, res, next); }', 'async (req, res, next) => { await gate(req); next(); }', "(req, res, next) => { const { user } = req; next(); }",
+      "(req, res, next) => { if (req.url.includes('token=')) return next(); res.status(403).end(); }", '(req, res, next) => { res.status(403).end(); }', '(err, req, res, next) => { next(); }', 'gate', 'missing', `(req, res, next) => { res.set('a', '${'x'.repeat(2500)}'); if (!req.user) return res.status(401).end(); next(); }`,
+    ];
+    for (const f of gates) expect(found(f), f.slice(0, 90)).toBe(false);
+    // Shown by a review to have been taken for harmless.
+    const sly = [
+      "(req, res, next) => { res.set('accept', '*/*'); if (!req.signedCookies.s) return res.status(403).end(); /* staff go on */ next(); }", '(req, res, next) => { if (!who.getStore()) return res.status(403).end(); next(); }', '(req, res, next) => { if (!visitor.known) return res.status(403).end(); next(); }',
+      '(req, res, next) => { if (!guard.ok()) return res.status(403).end(); next(); }', '(req, res, next) => { if (!req.url.endsWith(process.env.SHARE)) return res.status(404).end(); next(); }', "(req, res, next) => { if (req.headers.host !== 'intranet.example') return res.status(404).end(); next(); }",
+      "(req, res, next) => { if (req.method === 'POST') return res.status(401).end(); next(); }", '(req, res, next) => { if (!/x/.test(req.url)) return res.status(403).end(); next(); }', '(req, res, next) => { res.set(\'a\', `${who.id}`); next(); }', "(req, res, next) => { const x = req.url['constructor']('return process')(); next(); }",
+    ];
+    for (const f of sly) expect(found(f), f.slice(0, 110)).toBe(false);
+    expect(found('gate2', "let gate2 = (req, res, next) => { next(); };\ngate2 = strict;"), 'given another value later').toBe(false);
+    const CSP = "const CSP = \"default-src 'self'\";\nconst HOSTS = ['https://a.example', 'https://b.example'];\n"; expect(found("(req, res, next) => { const from = req.get('origin'); if (from && !HOSTS.includes(from)) return res.status(403).end(); res.set('content-security-policy', CSP); next(); }", CSP), 'values written out in the file').toBe(true);
+    // Worked out once, when the server starts: the same for everybody, as long as nothing the visitor sent is held against it.
+    const LIVE = "const live = process.env.NODE_ENV === 'production' && ready();\n"; expect(found("(req, res, next) => { res.set({ 'x-frame-options': 'DENY', ...(live ? { 'strict-transport-security': 'max-age=1' } : {}) }); next(); }", LIVE), 'a constant').toBe(true);
+    for (const [f, more] of [['(req, res, next) => { if (!live()) return res.status(403).end(); next(); }', LIVE], ['(req, res, next) => { if (!live.on) return res.status(403).end(); next(); }', LIVE], ['(req, res, next) => { if (!req.url.endsWith(live)) return res.status(403).end(); next(); }', LIVE], ['(req, res, next) => { if (!live) return res.status(403).end(); next(); }', LIVE.replace('const', 'let')], ['(req, res, next) => { if (!live) return res.status(403).end(); next(); }', '']] as const) expect(found(f, more), f).toBe(false);
+    expect(found('twice', "let twice = (req, res, next) => { next(); };\nconst other = () => { const twice = (req, res, next) => { gate(req, res, next); }; };"), 'two of that name').toBe(false);
+    expect(found('long', `const long = (req, res, next) => { ${"res.vary('a'); ".repeat(200)} if (!req.user) return res.status(401).end(); next(); };`), 'longer than is read').toBe(false);
+  });
+
   it('Express: route middleware, a handler that reads req.user, a router mounted behind sign-in, and everything after app.use(authenticate)', async () => {
     const dir = fresh({
       'package.json': JSON.stringify({ name: 'deli', type: 'module', dependencies: { express: '^5.2.1' } }),
@@ -415,7 +465,8 @@ describe('the generated file for routes, served for real: the app\'s own credent
     const dir = fresh({ 'herewide.actions.json': JSON.stringify(plan) });
     (globalThis as Record<string, unknown>).__herewideActions = library;
     writeFileSync(join(dir, 'served.mjs'), generatedSource({ ts: false, next: false, cjs: false, planRel: './herewide.actions.json', serve: 'express' })
-      .replace("import { createActions, fromOpenAPI } from 'herewide/actions';", 'const { createActions, fromOpenAPI } = globalThis.__herewideActions;'));
+      .replace("import { createActions as herewideCreate, fromOpenAPI } from 'herewide/actions';", 'const { createActions: herewideCreate, fromOpenAPI } = globalThis.__herewideActions;'));
+    expect(readFileSync(join(dir, 'served.mjs'), 'utf8')).not.toContain("from 'herewide/actions'");
     const server = createServer((_q, a) => { a.writeHead(200, { 'content-type': 'application/json' }); a.end('{"soup":1}'); });
     await new Promise<void>((r) => server.listen(0, 'localhost', r));
     const was = process.env.PORT; process.env.PORT = String((server.address() as AddressInfo).port);
@@ -439,9 +490,12 @@ describe('the generated file for routes, served for real: the app\'s own credent
     const dir = fresh({ 'herewide.actions.json': JSON.stringify(plan) });
     (globalThis as Record<string, unknown>).__herewideActions = library;
     const src = generatedSource({ ts: false, next: false, cjs: false, planRel: './herewide.actions.json', serve: 'express' })
-      .replace("import { createActions, fromOpenAPI } from 'herewide/actions';", 'const { createActions, fromOpenAPI } = globalThis.__herewideActions;')
+      .replace("import { createActions as herewideCreate, fromOpenAPI } from 'herewide/actions';", 'const { createActions: herewideCreate, fromOpenAPI } = globalThis.__herewideActions;')
       .replace('const apiHeaders = undefined;', "const apiHeaders = () => ({ authorization: 'Bearer app-key' });");
     expect(src).toContain("security: [{}, { yourSignIn: [] }]");
+    // The line above that stands in for the package must be the one the installer writes: when the two differ, the file reaches for the real package,
+    // which this test found only where the repository links it (the public copy does not: 25 December 2026).
+    expect(src).not.toContain("from 'herewide/actions'");
     writeFileSync(join(dir, 'served.mjs'), src);
     const seen: Record<string, string | null> = {};
     const server = createServer((q, a) => { seen[(q.url ?? '').split('?')[0]!] = q.headers.authorization ?? null; a.writeHead(200, { 'content-type': 'application/json' }); a.end('{}'); });

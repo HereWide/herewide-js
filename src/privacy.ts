@@ -1,4 +1,5 @@
-import { existsSync, readFileSync, readdirSync, statSync } from 'node:fs';
+import { existsSync, readdirSync, statSync } from 'node:fs';
+import { readFileSync } from './your-bytes';
 import { dirname, extname, join, posix, relative, resolve } from 'node:path';
 
 /**

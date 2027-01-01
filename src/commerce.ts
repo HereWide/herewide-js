@@ -1,5 +1,6 @@
 import { createHash } from 'node:crypto';
-import { existsSync, mkdirSync, readFileSync, rmSync, readdirSync, rmdirSync, statSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, rmSync, readdirSync, rmdirSync, statSync } from 'node:fs';
+import { readFileSync, writeFileSync } from './your-bytes';
 import { dirname, join, relative, resolve, sep } from 'node:path';
 import { safeRecordedPath } from './manifest';
 import { bookingAdvice, detectCommerce, describeCommerce, type Adapter, type CommerceDetection } from './commerce-detect';

@@ -29,7 +29,11 @@ export function resolveOrigin(flag: string | undefined, env: NodeJS.ProcessEnv =
 }
 
 /** The tool's own version: the same as its package.json. */
-export const VERSION = '0.2.3';
+export const VERSION = '0.3.0-preview.1';
+/** A version with a dash is a preview, and says so. npm gives it only to those who ask for it by name. */
+export const PREVIEW = VERSION.includes('-');
+/** What to write after `npm install`, so that a preview never turns into the normal version by following its own advice. */
+export const PACKAGE = PREVIEW ? `herewide@${VERSION}` : 'herewide';
 
 /** ` --origin <address>` when the person chose an address other than this build's default, so a command we print for them reaches the same service. */
 export const originArg = (origin: string, channel: 'published' | 'local' = BUILD_CHANNEL): string => (origin.replace(/\/+$/, '') === defaultOrigin(channel) ? '' : ` --origin ${origin.replace(/\/+$/, '')}`);

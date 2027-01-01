@@ -1,4 +1,5 @@
-import { existsSync, readdirSync, readFileSync, statSync } from 'node:fs';
+import { existsSync, readdirSync, statSync } from 'node:fs';
+import { readFileSync } from './your-bytes';
 import { join, relative, resolve, sep } from 'node:path';
 import { detectProject, type Detection } from './detect';
 

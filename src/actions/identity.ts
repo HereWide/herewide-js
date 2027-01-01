@@ -13,6 +13,7 @@
  * Keys are fetched only from the operators in `trust`, never from an address a request brings along.
  */
 import { createHash, createPrivateKey, createPublicKey, sign, verify, type KeyObject } from 'node:crypto';
+import { quiet } from './quiet';
 
 /**
  * Proves who is calling, or answers null. Anything of yours that proves it fits here too: an OAuth client, a key you issued, a client certificate.
@@ -120,6 +121,8 @@ function usable(list: unknown): Map<string, Key> {
 }
 
 export function verifySignatures(o: SignatureOptions): AgentVerifier {
+  /** Your onReject is told, and no more: one that fails, at once or later, changes nothing. */
+  const reject = (why: string): void => { try { quiet(o.onReject?.(why)); } catch { /* a log that fails changes nothing */ } };
   const host = (h: string) => { const x = h.trim().toLowerCase(); if (!/^[a-z0-9.-]+(:\d{1,5})?$/.test(x)) throw new Error(`"${h}" is not a host name, such as cabins.example.`); return x; };
   if (!o.hosts?.length) throw new Error('verifySignatures needs hosts: the names your website is reached by. Without them, a signature made for another website would count here.');
   if (!o.trust?.length) throw new Error('verifySignatures needs trust: the operators you accept, such as chatgpt.com.');
@@ -142,7 +145,7 @@ export function verifySignatures(o: SignatureOptions): AgentVerifier {
       // A directory that is away for a moment does not take away keys already known: a day at most.
       const was = cache.get(url);
       cache.set(url, was && was.at > now - 86_400_000 ? { ...was, until: now + 60_000 } : { at: 0, until: now + 60_000, byId: new Map() });
-      o.onReject?.(`${url}: ${(e as Error).message}`);
+      reject(`${url}: ${(e as Error).message}`);
     }
   }
   async function keyOf(name: string, url: string, id: string): Promise<KeyObject | null> {
@@ -161,10 +164,10 @@ export function verifySignatures(o: SignatureOptions): AgentVerifier {
   }
 
   return async (r) => {
-    const no = (why: string): null => { o.onReject?.(why); return null; };
+    const no = (why: string): null => { reject(why); return null; };
     let bad: string | null = null;
     /** From here on the signature names somebody you trust. */
-    const broken = (why: string): void => { bad ??= why; o.onReject?.(why); };
+    const broken = (why: string): void => { bad ??= why; reject(why); };
     const [si, sg, sa] = [r.headers.get('signature-input'), r.headers.get('signature'), r.headers.get('signature-agent')?.trim()];
     if (!si || !sg) return null; // not signed: nothing to say about it
     if (!sa) return no('no Signature-Agent');

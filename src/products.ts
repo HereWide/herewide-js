@@ -5,7 +5,7 @@
  */
 import { INSTALL_PRODUCTS } from '../vendor/contracts/assistant-install';
 
-export const PRODUCT_IDS = ['measurement', 'forms', 'errors', 'commerce', 'mcp'] as const;
+export const PRODUCT_IDS = ['measurement', 'forms', 'errors', 'commerce', 'mcp', 'assistants'] as const;
 export type ProductId = (typeof PRODUCT_IDS)[number];
 
 export interface Product { id: ProductId; name: string; benefit: string; byDefault: boolean; needsKey: boolean; requires: ProductId[] }
@@ -13,7 +13,7 @@ export interface Product { id: ProductId; name: string; benefit: string; byDefau
 /** From the one source the assistant instructions are generated from, so the command and the instructions never disagree. */
 export const PRODUCTS: Product[] = INSTALL_PRODUCTS.map((p) => ({ ...p, id: p.id as ProductId, requires: [...p.requires] as ProductId[] }));
 
-const ALIASES: Record<string, ProductId> = { analytics: 'measurement', web: 'measurement', website: 'measurement', speed: 'measurement', versions: 'measurement', form: 'forms', monitoring: 'errors', error: 'errors', ucp: 'commerce', acp: 'commerce', webmcp: 'mcp' };
+const ALIASES: Record<string, ProductId> = { assistant: 'assistants', agents: 'assistants', identity: 'assistants', customers: 'assistants', analytics: 'measurement', web: 'measurement', website: 'measurement', speed: 'measurement', versions: 'measurement', form: 'forms', monitoring: 'errors', error: 'errors', ucp: 'commerce', acp: 'commerce', webmcp: 'mcp' };
 
 /** Parses --products. Returns the list in canonical order (with what each needs), or a message naming what is unknown. */
 export function parseProductList(raw: string | undefined, fallback: ProductId[] = ['measurement']): ProductId[] | string {

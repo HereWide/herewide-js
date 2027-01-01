@@ -1,4 +1,5 @@
-import { chmodSync, existsSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { chmodSync, existsSync, rmSync } from 'node:fs';
+import { readFileSync, writeFileSync } from './your-bytes';
 import { basename, resolve } from 'node:path';
 import { MANIFEST } from './commerce';
 import { CONTRACT_BASE_PATH, SECRET_ENV } from './commerce-templates';

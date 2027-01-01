@@ -7,10 +7,12 @@
  *
  * What it cannot do, it says: a purchase needs a price worked out in code, and signed-in access needs the app's own sign-in; both need the library.
  */
-import { existsSync, mkdirSync, readFileSync, rmSync } from 'node:fs';
+import { existsSync, mkdirSync, rmSync } from 'node:fs';
+import { readFileSync } from './your-bytes';
 import { createServer, type Server } from 'node:http';
 import { join, resolve } from 'node:path';
 import { createActions, fromOpenAPI, memoryStore, sqliteStore, type OpenApiOperation, type Store } from './actions/index';
+import { readJson } from './discover-actions';
 import { MANIFEST_FILE } from './manifest';
 import { checkProposal, PROPOSAL_FILE, type Proposal } from './discover-plan';
 
@@ -84,18 +86,18 @@ export async function actionsServe(o: ServeOptions, out: Out): Promise<number> {
   const file = join(dir, PROPOSAL_FILE);
   if (!existsSync(file)) { out(`No ${PROPOSAL_FILE} here. Start with: npx herewide actions init --from <your API's OpenAPI description, a file or its address>`); return 1; }
   let p: Proposal; let spec: unknown;
-  try { p = JSON.parse(readFileSync(file, 'utf8')) as Proposal; } catch (e) { out(`${PROPOSAL_FILE} is not valid JSON: ${(e as Error).message}`); return 1; }
+  try { p = readJson(file) as Proposal; } catch (e) { out(`${PROPOSAL_FILE} is not valid JSON: ${(e as Error).message}`); return 1; }
   if (!p.source?.openapi) { out(`Your own server offers these actions (${p.generated?.file ?? 'the actions file'}): start your app as usual, then: npx herewide actions try <its address>/api/actions`); return 1; }
   try { spec = JSON.parse(readFileSync(join(dir, p.source.openapi), 'utf8')); } catch (e) { out(`${p.source.openapi} could not be read: ${(e as Error).message}`); return 1; }
   const operations: Record<string, OpenApiOperation> = {};
   for (const [id, x] of Object.entries(p.operations ?? {})) {
-    if (!x.access) continue;
+    if (!x?.access) continue;
     if (x.risk === 'purchase') { out(`  Not offered: ${id}. A purchase needs a price your server works out, which takes code (docs/actions.md, "An API you already have").`); continue; }
     if (x.access === 'signed-in') { out(`  Not offered: ${id}. "signed-in" needs your app's own sign-in, which takes code (docs/actions.md). Use "public" or "verified-agent", or leave it null.`); continue; }
     operations[id] = { access: x.access, ...(x.risk ? { risk: x.risk } : {}), ...(x.name ? { name: x.name } : {}), ...(x.description ? { description: x.description } : {}), ...(x.exposeProtected === true ? { exposeProtected: true } : {}) } as OpenApiOperation;
   }
   // The same rules as `actions check`: nothing is served while one of them is broken.
-  const chosen = Object.fromEntries(Object.entries(p.operations ?? {}).filter(([id, x]) => operations[id] || !x.access));
+  const chosen = Object.fromEntries(Object.entries(p.operations ?? {}).filter(([id, x]) => operations[id] || !x?.access));
   const wrong = checkProposal({ ...p, operations: chosen }, servedCode(env), spec, { ...env, NODE_ENV: undefined }).findings.filter((f) => f.level === 'problem');
   if (wrong.length) { out('Nothing is served until this is put right:'); for (const f of wrong) out(`  ✗ ${f.op ? `${f.op}: ` : ''}${f.message}`); return 1; }
   if (!Object.keys(operations).length) { out(`Nothing is offered yet: give an operation an access in ${PROPOSAL_FILE}, then run this again.`); return 1; }

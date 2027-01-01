@@ -107,8 +107,19 @@ export interface ImportedApi<U = unknown> {
 const METHODS = ['get', 'head', 'post', 'put', 'patch', 'delete'] as const;
 /** Headers a description must never let a caller set: credentials, routing, framing, and the request id this module sends itself. */
 const NEVER_FORWARDED = /^(authorization|proxy-authorization|cookie|set-cookie|host|content-length|content-type|transfer-encoding|connection|upgrade|te|trailer|expect|forwarded|x-forwarded-.*|x-real-ip|idempotency-key|origin|referer)$/i;
-/** Keywords that describe and never constrain: dropped. readOnly and writeOnly decide which side a property is on (below). */
+/** Keywords that describe and never constrain: dropped (but for title, description and examples of what a caller sends). readOnly and writeOnly decide which side a property is on (below). */
 const ANNOTATIONS = new Set(['description', 'title', 'example', 'examples', 'deprecated', 'externalDocs', 'xml', 'readOnly', 'writeOnly', 'nullable', '$comment', 'contentMediaType', 'contentEncoding']);
+/** What the business wrote about a field for whoever fills it in: kept in what a caller sends, so that nobody has to guess what a day looks like. It constrains nothing. */
+// Of a sensible length: a description of 200,000 characters went to every assistant with the list of tools (found by the twentieth reader). A title of
+// 200 characters, a description of 1,000, five examples of 300 each; what is longer is cut, and an example that is longer is left out.
+const short = (t: string, most: number): string => (t.length > most ? `${t.slice(0, most - 1).trimEnd()}…` : t);
+const wordsOf = (s: Json): Json => {
+  const examples = Array.isArray(s.examples) ? s.examples.filter((x) => { try { return JSON.stringify(x).length <= 300; } catch { return false; } }).slice(0, 5) : [];
+  return { ...(typeof s.title === 'string' && s.title ? { title: short(s.title, 200) } : {}), ...(typeof s.description === 'string' && s.description ? { description: short(s.description, 1000) } : {}), ...(examples.length ? { examples } : {}) };
+};
+/** A converted schema without those words, all the way down. A property that is itself called "title" stays: it is a field. */
+const bare = (v: unknown): unknown => !isObj(v) ? v : Object.fromEntries(Object.entries(v).filter(([k]) => k !== 'title' && k !== 'description' && k !== 'examples')
+  .map(([k, x]) => [k, k === 'properties' && isObj(x) ? Object.fromEntries(Object.entries(x).map(([n, p]) => [n, bare(p)])) : k === 'items' || k === 'additionalProperties' ? bare(x) : x]));
 const CHECKED_FORMATS = new Set(['date', 'date-time', 'email', 'uuid', 'uri']);
 /** Formats that only say how a value is stored: dropped. Any other format stops the import of a request schema. */
 const STORAGE_FORMATS = new Set(['int32', 'int64', 'float', 'double', 'password', 'byte']);
@@ -144,14 +155,15 @@ function convert(spec: Json, raw: unknown, where: string, side: 'in' | 'out', se
   if (Array.isArray(s.allOf)) {
     // Composition of objects, as descriptions often write it: merged, and a property described twice differently stops the import.
     const { allOf, ...own } = s;
-    const parts = [...(Object.keys(own).some((k) => !ANNOTATIONS.has(k) && !k.startsWith('x-')) ? [own] : []), ...allOf].map((p, i) => convert(spec, p, `${where}.allOf[${i}]`, side, r.seen)).filter((p) => Object.keys(p).length > 0);
-    const out: JsonSchema = { type: 'object', properties: {}, required: [] };
+    const parts = [...(Object.keys(own).some((k) => !ANNOTATIONS.has(k) && !k.startsWith('x-')) ? [own] : []), ...allOf].map((p, i) => convert(spec, p, `${where}.allOf[${i}]`, side, r.seen)).filter((p) => Object.keys(bare(p) as Json).length > 0);
+    const out: JsonSchema = { type: 'object', ...(side === 'in' ? wordsOf(s) : {}), properties: {}, required: [] };
     for (const p of parts) {
       if (p.type !== 'object') throw new Error(`${where}: allOf of anything but objects cannot be checked here.`);
       for (const [k, v] of Object.entries((p.properties as Json | undefined) ?? {})) {
         const had = (out.properties as Json)[k];
-        if (had !== undefined && JSON.stringify(had) !== JSON.stringify(v)) throw new Error(`${where}: ${k} is described differently in two parts of allOf.`);
-        (out.properties as Json)[k] = v;
+        // Two parts may say it in different words: only what is checked has to agree.
+        if (had !== undefined && JSON.stringify(bare(had)) !== JSON.stringify(bare(v))) throw new Error(`${where}: ${k} is described differently in two parts of allOf.`);
+        (out.properties as Json)[k] = isObj(had) ? { ...(v as Json), ...wordsOf(had) } : v;
       }
       out.required = [...new Set([...(out.required as string[]), ...((p.required as string[] | undefined) ?? [])])];
       if (p.additionalProperties !== undefined) out.additionalProperties = p.additionalProperties;
@@ -159,7 +171,7 @@ function convert(spec: Json, raw: unknown, where: string, side: 'in' | 'out', se
     if (side === 'in' && out.additionalProperties === undefined) out.additionalProperties = false;
     return out;
   }
-  const out: JsonSchema = {};
+  const out: JsonSchema = side === 'in' ? wordsOf(s) : {};
   const nullable = s.nullable === true;
   for (const [k, v] of Object.entries(s)) {
     if (ANNOTATIONS.has(k) || k.startsWith('x-')) continue;
@@ -225,6 +237,8 @@ function plan(spec: Json, operationId: string, method: string, path: string, pat
     const schema = opt.input ? {} : convert(spec, p.schema, `${where}.${name}`, 'in');
     const scalar = (t: unknown) => ['string', 'integer', 'number', 'boolean'].includes(Array.isArray(t) ? String(t[0]) : String(t));
     if (!opt.input && !(scalar(schema.type) || ((p.in === 'query') && schema.type === 'array' && isObj(schema.items) && scalar(schema.items.type)) || Array.isArray(schema.enum))) throw new Error(`${where}: parameter ${name} must be text, a number, true or false${p.in === 'query' ? ', or a list of them' : ''}.`);
+    // What is said of the parameter itself is said of this use of it, and goes before what its schema says.
+    if (!opt.input && typeof p.description === 'string' && p.description) schema.description = short(p.description, 1000);
     params.push({ name, in: p.in, required: p.in === 'path' || p.required === true, schema });
   }
   for (const m of path.matchAll(/\{([^}]+)\}/g)) if (!params.some((p) => p.in === 'path' && p.name === m[1])) throw new Error(`${where}: {${m[1]}} in ${path} is not a declared path parameter.`);
@@ -354,10 +368,10 @@ export function fromOpenAPI<U = unknown>(spec: unknown, o: OpenApiImportOptions<
       if (v === undefined || v === null) continue;
       if (prm.in === 'path') {
         const text = String(v);
-        if (text === '' || text === '.' || text === '..') throw new NotDone(`${prm.name} is not a value this accepts. Nothing was done.`);
+        if (text === '' || text === '.' || text === '..') throw new NotDone(`${prm.name} is not a value this accepts. Nothing new was done by this call.`);
         path = path.split(`{${prm.name}}`).join(encodeURIComponent(text));
       } else if (prm.in === 'query') for (const x of Array.isArray(v) ? v : [v]) query.append(prm.name, String(x));
-      else if (/[\r\n]/.test(String(v))) throw new NotDone(`${prm.name} is not a value this accepts. Nothing was done.`);
+      else if (/[\r\n]/.test(String(v))) throw new NotDone(`${prm.name} is not a value this accepts. Nothing new was done by this call.`);
       else headers[prm.name.toLowerCase()] = String(v);
     }
     let body: string | undefined;
@@ -381,7 +395,7 @@ export function fromOpenAPI<U = unknown>(spec: unknown, o: OpenApiImportOptions<
     }
     const url = new URL(`${root}${path}${query.size ? `?${query}` : ''}`);
     // The request stays where your credential is meant to go.
-    if (url.origin !== base.origin || !url.pathname.startsWith(base.pathname.replace(/\/+$/, ''))) throw new NotDone('This request would leave the business\'s own API. Nothing was done.');
+    if (url.origin !== base.origin || !url.pathname.startsWith(base.pathname.replace(/\/+$/, ''))) throw new NotDone('This request would leave the business\'s own API. Nothing new was done by this call.');
     const r = await send(url.href, { method: p.method.toUpperCase(), headers, ...(body !== undefined ? { body } : {}), redirect: 'error', signal: AbortSignal.timeout(timeout) });
     const text = await (async () => {
       const reader = r.body?.getReader();
@@ -420,7 +434,7 @@ export function fromOpenAPI<U = unknown>(spec: unknown, o: OpenApiImportOptions<
       return kept;
     }
     // Said no, and so nothing happened: the request can be tried again. A conflict is taken as that too (taken, sold out), except where it may mean "still busy".
-    if (r.status >= 400 && r.status < 500 && ![408, 425, 429].includes(r.status)) throw new NotDone(r.status === 404 ? 'Not found. Nothing was done.' : r.status === 409 ? 'The business\'s system says this is no longer possible (taken or changed). Nothing was done.' : 'The business\'s system did not accept this. Nothing was done.');
+    if (r.status >= 400 && r.status < 500 && ![408, 425, 429].includes(r.status)) throw new NotDone(r.status === 404 ? 'Not found. Nothing new was done by this call.' : r.status === 409 ? 'The business\'s system says this is no longer possible (taken or changed). Nothing new was done by this call.' : 'The business\'s system did not accept this. Nothing new was done by this call.');
     throw new Error(`${where}: your API answered ${r.status}.`);
   }
 

@@ -14,7 +14,7 @@ Only the latest released version on npm receives fixes.
 
 ## What this repository is
 
-The `herewide` command (`npx herewide`) and the `herewide/actions` library. Neither has runtime dependencies. What the command changes in a project, and how each change is undone, is in [docs/security.md](docs/security.md).
+The `herewide` command (`npx herewide`) and the `herewide/actions` library. Neither has runtime dependencies. What the command changes in a project, and how each change is undone, is in [docs/security.md](docs/security.md). The same page lists what a connected server and the website script send to HereWide, field by field, how to stop everything, and how to leave.
 
 ## Checking a release
 

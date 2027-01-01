@@ -1,23 +1,30 @@
-import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, readdirSync, rmSync, rmdirSync } from 'node:fs';
+import { canTake, readFileSync, writeFileSync } from './your-bytes';
 import { basename, dirname, join, resolve } from 'node:path';
-import { detectArchitecture, supportText, type Architecture } from './architecture';
+import { stripCustomers } from './assistant-access';
+import { codeFiles, frameworkNotRead } from './actions-cli';
+import { notFinished, settingsLines, writtenByHand } from './by-hand';
+import { forgetPermissions } from './forget-permissions';
+import { detectSite, headAt, supportText, type Architecture, type Stop } from './architecture';
 import { cspEdits, cspFindings, withoutSource } from './csp';
 import { addCommerce } from './commerce';
 import { connectCommerce, disconnectCommerce } from './commerce-onboard';
-import { applyInstall, doctor, htmlSnippet, install as legacyInstall, nuxtPlugin, PROJECT_KEY, stripInstall, waitForNewEvent, type InstallOptions } from './install';
+import { applyInstall, dirArg, doctor, folderArg, htmlSnippet, shown, install as legacyInstall, detectTarget, nuxtPlugin, PROJECT_KEY, stripInstall, waitForNewEvent, type InstallOptions } from './install';
 import {
-  MANIFEST_FILE, clearPending, deleteManifest, diff, merge, isAsLeft, readManifest, recoveredLines, recoverPending, removeEmptyFolders, safeRecordedPath, snapshot, undo, without, writeManifest, writePending,
+  MANIFEST_FILE, canRecord, clearPending, deleteManifest, diff, merge, isAsLeft, readManifest, recordedProducts, recoveredLines, recoverPending, removeEmptyFolders, safeRecordedPath, snapshot, undo, undoOrder, without, writeManifest, writePending,
   type Change, type InstallManifest, type Snapshot, type Undo,
 } from './manifest';
 import { addMcp, MCP_MARK_END, MCP_MARK_START } from './mcp-install';
 import { addBeside, consentPlan, describePrivacy, detectPrivacy, excludeValue, gateComponent, gateFile, privatePages, type SitePrivacy } from './privacy';
 import { signInForProjectKey, type SignInResult } from './sign-in';
 import { PRODUCTS, PRODUCT_IDS, productLines, withDependents, withRequirements, type ProductId } from './products';
-import { asGenerated, builtinClientFile, clientFile, hasServerSdk, instrumentationFile } from './setup';
+import { asGenerated, builtinClientFile, clientFile, hasServerSdk, instrumentationFile, setup, yourChanges } from './setup';
+import { findLogin, notWired, siteCode } from './assistant-login';
+import { addSkill } from './skill';
 import { stillUsed, usedLines } from './still-used';
 import { detectProject, usesStripeConnect, STRIPE_CONNECT_ADVICE } from './detect';
 import { VERSION, originArg } from './origin';
-import { onNpm } from './registry';
+import { NPM_NOT_ASKED, onNpm } from './registry';
 import { covered, findSiteAddresses, hostOf } from './site-address';
 import type { Check } from './verify';
 
@@ -113,13 +120,13 @@ add_action(
 const clientRelease = (a: Architecture): string | undefined => (a.id === 'next-app' || a.id === 'next-pages' ? 'process.env.NEXT_PUBLIC_HEREWIDE_RELEASE || process.env.NEXT_PUBLIC_VERCEL_GIT_COMMIT_SHA' : a.id === 'vite-react' || a.id === 'react-router' || a.id === 'remix' ? 'import.meta.env.VITE_HEREWIDE_RELEASE' : undefined);
 
 /** Beside the site's own analytics, behind the same rule: the component HereWide owns, one import and one element in the site's file. */
-function planBeside(root: string, a: Architecture, o: InstallOptions, p: SitePrivacy): Plan {
+function planBeside(root: string, a: Architecture, o: InstallOptions, p: SitePrivacy, earlier: Plan): Plan {
   const mount = p.mount!;
-  const writes: Write[] = [];
+  const writes: Write[] = [...earlier.writes];
   const path = gateFile(mount.file);
   const component = gateComponent({ origin: o.origin, projectKey: o.projectKey, exclude: o.exclude, typescript: path.endsWith('.tsx'), release: clientRelease(a), mark: MARK });
   const current = read(root, path);
-  if (current !== null && !current.includes(MARK)) return { writes, notes: [`${path} exists and was not written by HereWide: nothing changed.`] };
+  if (current !== null && !current.includes(MARK)) return { writes, notes: [...earlier.notes, `${path} exists and was not written by HereWide: nothing changed.`] };
   if (current !== component) writes.push({ path, content: component, why: 'loads HereWide, and stops it', whole: true });
   const before = read(root, mount.file)!;
   const after = addBeside(before, mount, '// herewide:import');
@@ -131,13 +138,31 @@ function planBeside(root: string, a: Architecture, o: InstallOptions, p: SitePri
     const is = stripInstall(was);
     if (is !== was) writes.push({ path: f, content: is, why: 'the earlier line, which did not wait for consent, taken out' });
   }
-  return { writes, notes: [] };
+  return { writes, notes: earlier.notes };
 }
 
-function planMeasurement(root: string, a: Architecture, o: InstallOptions, p: SitePrivacy | null): Plan {
-  if (p && consentPlan(p) === 'beside') return planBeside(root, a, o, p);
-  const writes: Write[] = [];
-  const notes: string[] = [];
+/**
+ * An earlier version could put the line where it does not belong: into an email (it does nothing there, and may get the email refused), into what a build
+ * writes, or into another project's website below this one. The installer's own block only; a file it may have missed this time is left alone.
+ */
+function takeOutEarlier(root: string, a: Architecture, recorded: ReadonlySet<string>): Plan {
+  const writes: Write[] = [], notes: string[] = [];
+  for (const path of new Set([...a.leftOut, ...a.inCode, ...(a.partly ? [] : recorded)])) {
+    if (a.files.includes(path) || safeRecordedPath(root, path) === null) continue;
+    const was = read(root, path);
+    if (was === null || !/<!--\s*(?:herewide|actfor):start\s*-->/.test(was)) continue;
+    const is = stripInstall(was);
+    if (is === was) continue;
+    // Without a record, removing HereWide later would put the file back as it is now, line and all: then it is for the person to take out.
+    if (recorded.has(path)) writes.push({ path, content: is, why: 'the earlier line taken out: not a page of this website' });
+    else notes.push(`${path} holds a HereWide line from an earlier version and is not a page visitors open: take that line out by hand.`);
+  }
+  return { writes, notes };
+}
+
+function planMeasurement(root: string, a: Architecture, o: InstallOptions, p: SitePrivacy | null, /** Files the record of an earlier install holds. */ recorded: ReadonlySet<string>): Plan {
+  const { writes, notes } = takeOutEarlier(root, a, recorded);
+  if (p && consentPlan(p) === 'beside') return planBeside(root, a, o, p, { writes, notes });
   const opts = { ...o, extra: a.releaseAttr };
   if (a.placement === 'create-next-document' || a.placement === 'nuxt-plugin' || a.placement === 'wordpress-plugin') {
     const path = a.files[0]!;
@@ -187,7 +212,7 @@ function planErrors(root: string, a: Architecture, o: InstallOptions): Plan {
   for (const [path, content, why] of files) {
     const current = read(root, path);
     if (current !== null && !SETUP_MARK.test(current)) { notes.push(`kept ${path} (yours): add HereWide's reportError call to it by hand, see the developer guide.`); continue; }
-    if (current !== null && current !== content && !asGenerated(current)) { notes.push(`kept ${path} (you changed it: left as it is).`); continue; }
+    if (current !== null && current !== content && !asGenerated(current)) { notes.push(`kept ${path} (you changed it: left as it is).${yourChanges(current)}`); continue; }
     if (current !== content) writes.push({ path, content, why });
   }
   const env = envBlock(root, [`NEXT_PUBLIC_HEREWIDE_PROJECT_KEY=${o.projectKey}`, `HEREWIDE_API_URL=${o.origin}`, 'HEREWIDE_API_KEY=   # from the HereWide dashboard (Developers), server-side only']);
@@ -216,7 +241,7 @@ function planWebMcp(root: string, a: Architecture, o: InstallOptions): Plan {
     if (before === null) continue;
     const clean = stripWebMcp(before);
     const nl = clean.includes('\r\n') ? '\r\n' : '\n';
-    const at = a.placement === 'next-app' ? (clean.search(/<\/head>/) >= 0 ? clean.search(/<\/head>/) : clean.search(/<\/body>/)) : a.placement === 'next-pages' ? clean.search(/<\/Head>/) : clean.search(/<\/head>/i);
+    const at = a.placement === 'next-app' ? (clean.search(/<\/head>/) >= 0 ? clean.search(/<\/head>/) : clean.search(/<\/body>/)) : a.placement === 'next-pages' ? clean.search(/<\/Head>/) : a.placement === 'html' ? headAt(clean) : clean.search(/<\/head>/i);
     if (at < 0) { notes.push(`${path}: no place for the WebMCP line found. Add it yourself: ${tag}`); continue; }
     const ind = /([ \t]*)$/.exec(clean.slice(0, at))![1]!;
     const open = jsx ? `{/* ${WEBMCP_START} */}` : `<!-- ${WEBMCP_START} -->`;
@@ -247,6 +272,7 @@ const STRIP: Record<ProductId, (s: string) => string> = {
   errors: stripBlock(ENV_START, ENV_END),
   commerce: stripBlock('# actfor-commerce:start', '# actfor-commerce:end'),
   mcp: (s) => stripBlock(MCP_MARK_START, MCP_MARK_END)(stripBlock('# herewide-mcp:start', '# herewide-mcp:end')(stripWebMcp(s))),
+  assistants: stripCustomers,
 };
 
 function hasMcpServer(root: string): boolean {
@@ -272,13 +298,95 @@ function changedLines(before: string, after: string): string[] {
 /** What is not shown is said: nobody agrees to what they cannot see. */
 const atMost = (lines: string[], n: number): string[] => (lines.length > n ? [...lines.slice(0, n), `... and ${lines.length - n} more lines (not shown)`] : lines);
 
-export function describeSite(dir: string): string[] {
-  const a = detectArchitecture(dir);
-  const found = describePrivacy(detectPrivacy(dir));
-  if (a && found.length) return [`Site: ${a.name} (${supportText(a.support)})`, `Version: ${a.release}`, 'Already on this site:', ...found];
-  return a ? [`Site: ${a.name} (${supportText(a.support)})`, `Version: ${a.release}`] : ['Site: no website files found here (no package.json framework, HTML page, template with a <head>, WordPress or Shopify theme).'];
+const names = (files: string[], n = 10): string => `${files.slice(0, n).map(shown).join(', ')}${files.length > n ? ` and ${files.length - n} more` : ''}`;
+const leftOutLine = (files: string[]): string => `Left out (emails, PDFs and the like, not pages visitors open): ${names(files)}. If one is a page, add the line to it by hand.`;
+const inCodeLine = (files: string[]): string => `Not changed: ${names(files)}. The <head> there is written by PHP code (often an email), and a line put into it would break that code. If visitors open it, add the line there by hand.`;
+const partlyLine = 'This folder holds more than 20,000 folders and pages, and HereWide did not look further: some pages may be without the line. Check the last ones, or put the line into the layout they share.';
+/** A folder found below the one the command was given. */
+const below = (base: string, dir: string): string => (base && base !== '.' ? `${base.replace(/[\\/]+$/, '')}/${dir}` : dir);
+/** One command for each website found. */
+const commands = (base: string, folders: Array<{ dir: string }>, origin: string): string[] => {
+  const args = folders.map((p) => folderArg(below(base, p.dir)));
+  return [...new Set(args)].map((a) => `  npx herewide install --dir ${a}${originArg(origin)}`)
+    .concat(args.includes('<folder>') ? ['  <folder>: a name above holds a character that a terminal acts on, so it is not written into a command. Open a terminal in that folder and run the command there, without --dir.'] : []);
+};
+const listed = (folders: Array<{ dir: string; name: string }>): string[] => folders.map((p) => `  ${shown(p.dir)} (${p.name})`);
+
+/** Why nothing is changed here, and what to do instead. */
+function stopLines(stop: Stop, dir: string, o: InstallOptions): string[] {
+  const attrs: Array<[string, string]> = [['src', `${o.origin}/herewide.js`], ['data-project', o.projectKey], ...(o.consent ? [['data-consent', o.consent] as [string, string]] : []), ...(o.exclude ? [['data-exclude', o.exclude] as [string, string]] : [])];
+  const line = ['', `  ${htmlSnippet(o)}`];
+  if (stop.kind === 'generator') {
+    const g = stop.generator!;
+    return [`${g.name} site found. Its pages are written again by every build, so a line put into them would be lost. Nothing was changed.`,
+      `Next: add HereWide yourself in ${g.file}. ${g.how(attrs)[0]}`, '', ...g.how(attrs).slice(1)];
+  }
+  if (stop.kind === 'projects' && stop.folders.length) {
+    return [`This folder holds more than one project, and HereWide installs into one website at a time. Nothing was changed. Websites found:`,
+      ...listed(stop.folders),
+      'Next: run the command for the website you want, for example:', ...commands(dir, stop.folders, o.origin)];
+  }
+  const why = stop.kind === 'projects' ? `This folder holds several projects, and it is not certain which files are your website's (found: ${names(stop.files, 5)}).`
+    : stop.kind === 'built' ? `The only pages found are ones your build writes (${names(stop.files, 5)}: the folder is in .gitignore), so a line put there would be lost.`
+    : stop.kind === 'in-code' ? `The only pages found have their <head> inside PHP code (${names(stop.files, 5)}), where a line put in by a tool would break that code.`
+    : `Only emails, PDFs and the like were found (${names(stop.files, 5)}), not a page that visitors open.`;
+  return [`${why} Nothing was changed.`, 'Next: run the command in your website\'s own folder, or pass it with --dir <folder>. By hand, add this line to the <head> of the layout every page uses (the source file, not a built one):', ...line];
+}
+/** What a real install would put into the line, from what the site already decided about consent and private pages. */
+function lineOptions(root: string, input: Pick<SiteInstallInput, 'origin' | 'consent' | 'includePrivate'>, projectKey: string): { o: InstallOptions; privacy: SitePrivacy; plan: 'none' | 'external' | 'beside'; ownPages: string[] } {
+  const privacy = detectPrivacy(root); // --consent none is about consent: private pages stay private
+  const plan = input.consent === 'none' ? 'none' : input.consent === 'external' ? 'external' : consentPlan(privacy);
+  // A site with no list of its own: the pages where people sign in or see what is theirs stay out, unless the owner wants them measured.
+  const ownPages = !privacy.excluded && !input.includePrivate ? privatePages(root) : [];
+  const o: InstallOptions = { projectKey, origin: input.origin, consent: plan === 'external' ? 'external' : undefined, exclude: privacy.excluded ? excludeValue(privacy.excluded.paths) : ownPages.length ? excludeValue(ownPages) : undefined };
+  return { o, privacy, plan, ownPages };
 }
 
+/** The server this project's code runs, when HereWide knows it by name, and whether customers sign in there in a way that `install --products assistants` can connect. */
+function serverHere(dir: string): { name: string | null; signIn: boolean } {
+  try {
+    const root = resolve(dir), unread = frameworkNotRead(root);
+    if (unread) return { name: unread, signIn: false };
+    if (!existsSync(join(root, 'package.json'))) return { name: null, signIn: false };
+    const code = siteCode(root);
+    const login = findLogin(code);
+    return { name: code.found.server?.name ?? null, signIn: login.kind !== 'none' && login.state !== 'not-yet' && !notWired(code) };
+  } catch { return { name: null, signIn: false }; }
+}
+
+export function describeSite(dir: string): string[] {
+  const { site: a, stop } = detectSite(dir);
+  const found = describePrivacy(detectPrivacy(dir));
+  if (a) return [`Site: ${a.name} (${supportText(a.support)})`, `Version: ${a.release}`, ...(a.leftOut.length ? [leftOutLine(a.leftOut)] : []), ...(a.inCode.length ? [inCodeLine(a.inCode)] : []), ...(a.partly ? [partlyLine] : []), ...(a.others.length ? ['Other websites in this folder, each installed on its own:', ...listed(a.others)] : []), ...(found.length ? ['Already on this site:', ...found] : [])];
+  if (stop?.kind === 'generator') return [`Site: ${stop.name} (instructions only: add the line in ${stop.generator!.file})`];
+  if (stop?.kind === 'projects' && stop.folders.length) return ['Site: several projects in this folder. Websites found:', ...listed(stop.folders)];
+  const server = serverHere(dir).name;
+  if (server) return [`Server: ${server}. No website pages in this folder: for the website line, run this in the folder that has them.`];
+  if (stop) return [`Site: no page to change (only ${stop.kind === 'built' ? 'pages your build writes' : 'files that are not certainly pages'}: ${names(stop.files, 5)})`];
+  return ['Site: no website files found here (no package.json framework, HTML page, template with a <head>, WordPress or Shopify theme).'];
+}
+
+/** Whether HereWide is in this folder already: recorded, or in code somebody wrote. */
+function isHere(dir: string): boolean {
+  try { const m = readManifest(resolve(dir)); if (m && recordedProducts(m).length) return true; } catch { return true; /* a record that cannot be trusted: status says so */ }
+  return existsSync(join(resolve(dir), 'package.json')) && codeFiles(resolve(dir)).length > 0;
+}
+/** The one next command that fits what is in this folder: `install --list` ends with it. */
+export function nextStep(dir: string, origin: string): string {
+  if (isHere(dir)) return `Next: npx herewide status${dirArg(dir)}${originArg(origin)}   (what is installed here, whether it works, and the one next step; changes nothing)`;
+  const { site, stop } = detectSite(dir);
+  const at = dirArg(dir);
+  if (!site && stop?.kind === 'projects' && stop.folders.length) return `Next: npx herewide install --list --dir ${folderArg(below(dir, stop.folders[0]!.dir))}   (${stop.folders.length === 1 ? 'the website found' : 'or another of the websites above'})`;
+  if (!site && stop?.kind === 'generator') return `Next: npx herewide install --dry-run${at}${originArg(origin)}   (prints the line and where it goes)`;
+  if (!site) {
+    const server = serverHere(dir);
+    if (server.signIn) return `Next: npx herewide install --products assistants --dry-run${at}   (your customers' own AI assistants, with their permission; changes nothing yet)`;
+    if (server.name) return `Next: npx herewide actions init --dry-run${at}   (what AI agents could do on this server; changes nothing yet)`;
+  }
+  return `Next: npx herewide install --site-url <your site>${at}${originArg(origin)}   (opens your browser to sign in and choose the website; or add --project-key pk_…)`;
+}
+
+const notRecorded = (w: Write): string => `${w.path} was not written: HereWide keeps no record of files in that folder, so it could not undo it (${w.why}).`;
 /** Where a run has got to, so that Ctrl+C can say truthfully what state the project is in. */
 type Stage = { at: 'asking' | 'writing' | 'recorded' };
 
@@ -286,7 +394,7 @@ export async function installSite(input: SiteInstallInput): Promise<number> {
   const stage: Stage = { at: 'asking' };
   const onInterrupt = (): void => {
     input.out(stage.at === 'recorded'
-      ? 'Stopped with Ctrl+C. HereWide is in your site and recorded in .herewide/install.json. Undo: npx herewide remove'+originArg(input.origin)+'. Check: npx herewide doctor'+originArg(input.origin)+'.'
+      ? 'Stopped with Ctrl+C. HereWide is in your site and recorded in .herewide/install.json. Undo: npx herewide remove'+originArg(input.origin)+dirArg(input.dir)+'. Check: npx herewide doctor'+originArg(input.origin)+dirArg(input.dir)+'.'
       : 'Stopped with Ctrl+C. Nothing was changed (any half-written file is put back on the next run).');
     process.exit(130);
   };
@@ -306,7 +414,7 @@ async function installSiteRun(input: SiteInstallInput, stage: Stage): Promise<nu
     const back = recoverPending(root);
     if (back) out(...recoveredLines(back));
   }
-  const a = detectArchitecture(root);
+  const { site: a, stop } = detectSite(root);
   const previous = readManifest(root);
   const products = withRequirements([...new Set([...input.products, ...((previous?.products ?? []) as ProductId[])])].filter((p) => (PRODUCT_IDS as readonly string[]).includes(p)));
   let projectKey = input.projectKey ?? previous?.projectKey ?? process.env.HEREWIDE_PROJECT_KEY ?? process.env.NEXT_PUBLIC_HEREWIDE_PROJECT_KEY ?? undefined;
@@ -315,7 +423,15 @@ async function installSiteRun(input: SiteInstallInput, stage: Stage): Promise<nu
 
   // Nothing here to install into: said before anybody is asked to sign in for it.
   if (!a && wantsLine) {
-    const tag = htmlSnippet({ projectKey: projectKey && PROJECT_KEY.test(projectKey) ? projectKey : 'pk_…', origin: input.origin });
+    const shown = projectKey && PROJECT_KEY.test(projectKey) ? projectKey : 'pk_…';
+    const server = stop?.kind === 'projects' || stop?.kind === 'generator' ? null : serverHere(root);
+    if (stop) out(...stopLines(stop, input.dir, lineOptions(root, input, shown).o), ...(shown === 'pk_…' && !stop.folders.length ? ['', 'The key (pk_…) is on the website\'s Install page in HereWide.'] : []));
+    if (server?.name) out(...(stop ? [''] : [`${server.name} found, but no website pages in this folder. Nothing was changed.`]), nextStep(input.dir, input.origin));
+    const earlier = stop ? (previous?.changes ?? []).filter((c) => { const s = c.product === 'measurement' ? read(root, c.path) : null; return s !== null && stripInstall(s) !== s; }).map((c) => c.path) : [];
+    if (earlier.length) out(`An earlier run put the line into ${names(earlier)}. Take it out with: npx herewide remove${originArg(input.origin)}${dirArg(input.dir)}`);
+    if (stop) return 1;
+    const tag = htmlSnippet({ projectKey: shown, origin: input.origin });
+    if (server?.name) { out('For the website line, run the command in the folder that has your pages, or add this to the <head> of every page:', '', `  ${tag}`); return 1; }
     out('No website found in this folder (no framework project, HTML page, template with a <head>, WordPress or Shopify theme). Nothing was changed.',
       'Next: run the command in your website\'s own folder (the one with package.json or index.html), or pass it: npx herewide install --dir <folder>'+originArg(input.origin)+'.',
       'By hand, add this line to the <head> of every page (the key is on the website\'s Install page in HereWide):', '', `  ${tag}`);
@@ -356,15 +472,13 @@ async function installSiteRun(input: SiteInstallInput, stage: Stage): Promise<nu
     out('That project key is not valid. It is the public key from the HereWide dashboard (Install page): pk_ followed by 24 letters and digits. Never paste an API key.', 'Next: copy the key from the Install page again, or leave --project-key out to sign in through the browser.');
     return 2;
   }
-  const privacy = wantsLine ? detectPrivacy(root) : null; // --consent none is about consent: private pages stay private
-  const plan = !privacy || input.consent === 'none' ? 'none' : input.consent === 'external' ? 'external' : consentPlan(privacy);
-  // A site with no list of its own: the pages where people sign in or see what is theirs stay out, unless the owner wants them measured.
-  const ownPages = privacy && !privacy.excluded && !input.includePrivate ? privatePages(root) : [];
-  const o: InstallOptions = { projectKey: projectKey ?? '', origin: input.origin, consent: plan === 'external' ? 'external' : undefined, exclude: privacy?.excluded ? excludeValue(privacy.excluded.paths) : ownPages.length ? excludeValue(ownPages) : undefined };
+  const { o, privacy, plan, ownPages } = wantsLine ? lineOptions(root, input, projectKey ?? '')
+    : { o: { projectKey: projectKey ?? '', origin: input.origin } as InstallOptions, privacy: null, plan: 'none' as const, ownPages: [] as string[] };
 
   // The MCP server package is not on npm yet: said now, before anything is changed for it.
   let sdkMcp: boolean | undefined;
-  if (products.includes('mcp') && hasMcpServer(root) && !input.packageSpec) sdkMcp = (await onNpm('@herewide/sdk-mcp')) === false ? false : undefined;
+  const askNpm = products.includes('mcp') && hasMcpServer(root) && !input.packageSpec;
+  if (askNpm && !input.dryRun) sdkMcp = (await onNpm('@herewide/sdk-mcp')) === false ? false : undefined;
 
   out(`HereWide ${VERSION}: ${a ? a.name : 'your project'}${signedIn?.projectName ? `, website "${signedIn.projectName}"` : ''}${input.dryRun ? ' (dry run: nothing is written)' : ''}`);
   if (placeholder) out('  No sign-in and nothing is created in HereWide. The key shown is a placeholder (pk_XXXX…); a real run asks you to approve in the browser and writes the real one.');
@@ -375,7 +489,9 @@ async function installSiteRun(input: SiteInstallInput, stage: Stage): Promise<nu
   const manifestPath = join(root, MANIFEST_FILE);
   const manifestBefore = existsSync(manifestPath) ? readFileSync(manifestPath) : null;
   const manifest: InstallManifest = previous ? structuredClone(previous) : { generatedBy: 'herewide install', version: 1, architecture: a?.id ?? null, origin: input.origin, projectKey: projectKey ?? null, products: [], changes: [], folders: [] };
-  const notes: string[] = [];
+  const notes: string[] = askNpm && input.dryRun ? [NPM_NOT_ASKED] : [];
+  /** Products of which nothing could be put in, and what each file would have held. */
+  const refused = new Map<ProductId, Write[]>();
   const written: Array<{ path: string; why: string; existed: boolean; lines: string[] }> = [];
   let code = 0;
   // What a failure must put back: every file this run changed, as it was, and the folders it made.
@@ -394,7 +510,7 @@ async function installSiteRun(input: SiteInstallInput, stage: Stage): Promise<nu
       if (!input.dryRun) out(`  Adding ${product}…`);
       let step: Plan = { writes: [], notes: [] }; // what this product changes
       if (product === 'measurement') {
-        step = planMeasurement(root, a!, o, plan === 'beside' ? privacy : null);
+        step = planMeasurement(root, a!, o, plan === 'beside' ? privacy : null, new Set((previous?.changes ?? []).filter((c) => c.product === 'measurement').map((c) => c.path)));
         if (input.allowCsp) step.writes.push(...cspEdits(root, input.origin).writes.map((w) => ({ ...w, why: 'your Content-Security-Policy, with your agreement: HereWide’s address added' })));
       }
       else if (product === 'forms') step.notes.push('Forms and refusals: measured by the website line once Forms is on for the project (dashboard, Forms). Where your code refuses a form, call herewide.formRefused(<form name>, { fields, reason }) to see why people do not finish.');
@@ -416,29 +532,48 @@ async function installSiteRun(input: SiteInstallInput, stage: Stage): Promise<nu
         if (r.code !== 0) code = r.code;
       }
       const safe: Write[] = [];
+      const noRecord: string[] = [], no: Write[] = []; let kept = 0;
+      const newFolders: string[] = []; // deepest first, for each file
+      const seen = step.writes.length ? before ?? snapshot(root) : null;
       for (const w of step.writes) {
         // A link may lead outside the site's folder, and what is written there could not be taken out again.
-        if (safeRecordedPath(root, w.path) === null) { notes.push(`${w.path} is a link, or leads outside this folder: not changed (${w.why}).`); continue; }
+        if (safeRecordedPath(root, w.path) === null) { notes.push(`${w.path} is a link, or leads outside this folder: not changed (${w.why}).`); no.push(w); continue; }
+        // A file saved in an encoding that cannot hold what would be written into it (your-bytes.ts): left as it is, and said.
+        if (existsSync(join(root, w.path)) && !canTake(join(root, w.path), w.content)) { notes.push(`${w.path} is not saved as UTF-8, and what HereWide would add cannot be written in its encoding: not changed (${w.why}). Save it as UTF-8 and run this again, or add the line by hand.`); no.push(w); continue; }
+        // What the record cannot hold, remove could not put back.
+        if (existsSync(join(root, w.path)) && !seen!.files.has(w.path)) { noRecord.push(w.path); no.push(w); continue; }
+        if (!existsSync(join(root, w.path)) && !canRecord(w.path)) { notes.push(notRecorded(w)); no.push(w); continue; }
         // A file HereWide wrote whole and somebody changed since is theirs: writing it again would lose their work.
         const mine = w.whole ? manifest.changes.find((c) => c.path === w.path && existsSync(join(root, c.path))) : undefined;
-        if (mine && !isAsLeft(readFileSync(join(root, w.path)), mine)) { notes.push(`kept ${w.path} (you changed it: left as it is). If the project key or an option is new, put it there by hand.`); continue; }
+        if (mine && !isAsLeft(readFileSync(join(root, w.path)), mine)) { notes.push(`kept ${w.path} (you changed it: left as it is). If the project key or an option is new, put it there by hand.`); kept++; continue; }
         safe.push(w);
       }
+      if (noRecord.length) notes.push(`Not changed: ${names(noRecord)}. HereWide cannot keep a copy of ${noRecord.length === 1 ? 'that file' : 'those files'}, so it could not undo the change. Add the line there by hand if visitors open ${noRecord.length === 1 ? 'it' : 'them'}.`);
       // The exact earlier bytes are saved first, so a stop at any moment can be put right on the next run.
       if (!input.dryRun && safe.length) writePending(root, safe);
       for (const w of safe) {
         const existed = existsSync(join(root, w.path));
         const was = existed ? read(root, w.path) ?? '' : '';
-        if (!input.dryRun) { mkdirSync(dirname(join(root, w.path)), { recursive: true }); writeFileSync(join(root, w.path), w.content); }
+        if (!input.dryRun) { const folder = dirname(join(root, w.path)); for (let d = folder; !existsSync(d); d = dirname(d)) newFolders.push(d); mkdirSync(folder, { recursive: true }); writeFileSync(join(root, w.path), w.content); }
         written.push({ path: w.path, why: w.why, existed, lines: w.why === 'page' ? [] : existed ? changedLines(was, w.content) : input.dryRun ? atMost(w.content.trimEnd().split(/\r?\n/).map((l) => `+ ${l}`), 80) : [] });
       }
       notes.push(...step.notes);
       if (before) {
-        const d = diff(product, before, snapshot(root));
+        const after = snapshot(root);
+        const d = diff(product, before, after);
         remember(d, before);
+        // The same for a file written new: without a place in the record it goes again.
+        for (const w of safe) if (!after.files.has(w.path) && existsSync(join(root, w.path))) {
+          rmSync(join(root, w.path));
+          for (const d of newFolders) if (existsSync(d) && readdirSync(d).length === 0) rmdirSync(d);
+          written.splice(written.findIndex((x) => x.path === w.path), 1);
+          notes.push(notRecorded(w)); no.push(w);
+        }
         merge(manifest, d, before);
         for (const p of d.deleted) notes.push(`Note: ${p} was deleted by this step; it is not restored by herewide remove.`);
       }
+      // Not one file of it is in: it is not installed, whatever else went well.
+      if (no.length && !kept && no.length === step.writes.length && !manifest.changes.some((c) => c.product === product)) { refused.set(product, no); if (!input.dryRun) clearPending(root); current = null; continue; }
       if (!manifest.products.includes(product)) manifest.products.push(product);
       manifest.products = PRODUCT_IDS.filter((p) => manifest.products.includes(p));
       manifest.projectKey = projectKey ?? manifest.projectKey;
@@ -473,9 +608,13 @@ async function installSiteRun(input: SiteInstallInput, stage: Stage): Promise<nu
   const entry = written.filter((w) => w.why !== 'page');
   const pages = written.filter((w) => w.why === 'page');
   const showLines = input.verbose || input.dryRun;
-  out(written.length ? '' : '', ...(written.length ? [] : ['  none: already installed with this key (unchanged).']));
+  out('', ...(written.length || refused.size ? [] : ['  none: already installed with this key (unchanged).']));
   for (const w of entry) { out(`  ${verb(w.existed)} ${w.path} (${w.why})`); if (showLines) for (const l of w.lines) out(`      ${l}`); }
   if (pages.length) out(`  ${input.dryRun ? 'would update' : 'updated'} ${pages.length} more ${pages.length === 1 ? 'page' : 'pages'}: ${pages.slice(0, 10).map((x) => x.path).join(', ')}${pages.length > 10 ? ' and others' : ''}`);
+  if (a?.leftOut.length && products.includes('measurement') && plan !== 'beside') out(`  ${leftOutLine(a.leftOut)}`);
+  if (a?.inCode.length && products.includes('measurement') && plan !== 'beside') out(`  ${inCodeLine(a.inCode)}`);
+  if (a?.partly && products.includes('measurement') && plan !== 'beside') out(`  IMPORTANT: ${partlyLine}`);
+  if (a?.others.length && products.includes('measurement')) out('  Other websites in this folder, not changed. Each is installed on its own:', ...listed(a.others).map((l) => `  ${l}`), ...commands(input.dir, a.others, input.origin).map((l) => `  ${l}`));
   for (const n of notes) out(n.startsWith(' ') || n === '' ? n : `  ${n}`);
   if (privacy && plan !== 'none') {
     if (plan === 'beside') out(`  HereWide sits beside your ${privacy.mount!.name}, behind the same rule: nothing loads before a visitor allows analytics, and it stops at once if they change their mind.`);
@@ -490,9 +629,16 @@ async function installSiteRun(input: SiteInstallInput, stage: Stage): Promise<nu
   if (ownPages.length) out(`  Kept off sign-in, account and admin pages: ${ownPages.join(', ')}. To measure them too, add --include-private-pages.`);
   else if (o.exclude) out(`  Kept off the pages your analytics already avoids (${privacy!.excluded!.file}:${privacy!.excluded!.line}): ${privacy!.excluded!.paths.join(', ')}`);
   if (o.exclude && !ownPages.length) out(plan === 'beside' ? '  On those pages HereWide is not even downloaded: the component beside your analytics adds the script only on other pages.' : '  On those pages a plain script tag is still downloaded by the browser (it cannot know before it reads the tag), and HereWide then sends nothing from them: no request of its own. To avoid even the download, HereWide must sit beside your own analytics component.');
+  if (refused.size) {
+    // What it would have written, so that the next step can be taken by hand.
+    for (const [product, files] of refused) for (const w of files) { out('', `${product}, by hand: ${existsSync(join(root, w.path)) ? 'change' : 'make'} ${w.path} yourself${existsSync(join(root, w.path)) ? ' with these lines' : ', with this in it'}:`); for (const l of existsSync(join(root, w.path)) ? changedLines(read(root, w.path) ?? '', w.content) : atMost(w.content.trimEnd().split(/\r?\n/), 80)) out(`      ${l}`); }
+    out('', `Not installed: ${[...refused.keys()].join(', ')}.${written.length ? ' The rest is as said above.' : ' Nothing was changed.'}`, notFinished([...refused.values()].flat().length));
+    if (!written.length) return 1;
+    code = 1;
+  }
   if (input.dryRun) { out('', 'Dry run: nothing was changed. Run again without --dry-run to make these changes.'); return code; }
   const recorded = manifest.changes.length > 0;
-  if (recorded) out(`  Recorded in ${MANIFEST_FILE}. Undo any time: npx herewide remove${originArg(input.origin)}${input.verbose ? ' (or `herewide remove --products <list>` for one product)' : ''}`);
+  if (recorded) out(`  Recorded in ${MANIFEST_FILE}. Undo any time: npx herewide remove${originArg(input.origin)}${dirArg(input.dir)}${input.verbose ? ' (or `herewide remove --products <list>` for one product)' : ''}`);
 
   // Commerce: the one step that needs the owner. One approval in the browser; the assistant never sees a secret.
   if (products.includes('commerce') && code === 0 && !input.offline && !previousHas(previous, 'commerce')) {
@@ -504,7 +650,6 @@ async function installSiteRun(input: SiteInstallInput, stage: Stage): Promise<nu
   // What is left, and only that: approval already added the site's address when the command knew it.
   const siteHost = (() => { try { return siteUrl ? new URL(/^[a-z]+:\/\//i.test(siteUrl) ? siteUrl : `https://${siteUrl}`).host.toLowerCase() : null; } catch { return null; } })();
   const domainDone = Boolean(signedIn && siteHost && signedIn.domains.includes(siteHost));
-  const dirArg = input.dir && input.dir !== '.' ? ` --dir "${input.dir}"` : '';
   const csp = products.includes('measurement') ? (input.allowCsp ? cspEdits(root, input.origin).left : cspFindings(root, input.origin)) : [];
   if (usesStripeConnect(root)) out('', `  ${STRIPE_CONNECT_ADVICE}`);
   out('', code === 0 ? 'Done. HereWide is in your code; it is live once you deploy.' : 'Finished with a problem (above).');
@@ -525,7 +670,7 @@ async function installSiteRun(input: SiteInstallInput, stage: Stage): Promise<nu
   const switches = products.filter((p) => p === 'forms' || p === 'errors' || p === 'mcp').map((p) => ({ forms: 'Forms', errors: 'Errors (Monitoring)', mcp: 'MCP / WebMCP analytics' } as Record<string, string>)[p]);
   if (switches.length) out(`  Switch on in HereWide: ${switches.join(', ')}.`);
   if (a?.releaseAttr && products.includes('measurement')) detail(`  Versions: ${plan === 'beside' ? (clientRelease(a) ? (clientRelease(a)!.includes('VITE_') ? 'VITE_HEREWIDE_RELEASE, read when the site is built.' : 'NEXT_PUBLIC_HEREWIDE_RELEASE, or the commit on Vercel, read when the site is built.') : 'connect deployments (GitHub, Vercel or Render) in the dashboard.') : a.release}`);
-  out(`  Check: npx herewide doctor${dirArg}${siteUrl ? ` --site-url ${siteUrl}` : ' --site-url <your site>'}${originArg(input.origin)}`);
+  out(`  Check: npx herewide doctor${dirArg(input.dir)}${siteUrl ? ` --site-url ${siteUrl}` : ' --site-url <your site>'}${originArg(input.origin)}`);
   if (products.includes('measurement') && (existsSync(join(root, 'vercel.json')) || existsSync(join(root, '.vercel')) || detectProject(root).existing.some((e) => e.id === 'vercel'))) out('  Version on Vercel: the commit reaches HereWide only while "Automatically expose System Environment Variables" is on (Project Settings, Environment Variables); otherwise set HEREWIDE_RELEASE (or NEXT_PUBLIC_HEREWIDE_RELEASE) when you build. doctor tells you when no version arrives.');
   if (input.verify === false || !products.some((p) => p !== 'commerce')) return code;
   out('  Checking…');
@@ -550,7 +695,33 @@ const previousHas = (m: InstallManifest | null, p: string) => !!m?.products.incl
 
 /* ------------------------------------------------------------------------------------------------ remove */
 
-export interface SiteRemoveInput { dir: string; origin: string; products?: ProductId[]; dryRun: boolean; out: (line: string) => void; offline?: boolean; keepShop?: boolean; open?: (url: string) => boolean; projectId?: string }
+export interface SiteRemoveInput { dir: string; origin: string; products?: ProductId[]; dryRun: boolean; out: (line: string) => void; offline?: boolean; keepShop?: boolean; open?: (url: string) => boolean; projectId?: string; /** What is left of the developer's own was said already, by the removal of the actions. */ byHandSaid?: boolean }
+
+/**
+ * What other HereWide commands wrote here, which `herewide remove` does not take out, each with the command that does. Their own dry runs say what
+ * they would remove, so the two never disagree. Read only.
+ */
+function leftBehind(root: string, dir: string, origin: string, handled: ReadonlySet<string>): string[] {
+  const at = dirArg(dir);
+  const lines: string[] = [];
+  /** What the command takes out, what it leaves because somebody changed it, and what it leaves because the project's own code uses it. */
+  const sort = (said: string[]) => {
+    const of = (...res: RegExp[]) => said.flatMap((l) => res.map((re) => re.exec(l)?.[1]).find(Boolean) ?? []).filter((p) => !handled.has(p));
+    return { goes: of(/^would remove (?:the HereWide blocks from )?(\S+)/, /^updated (\S+) \((?:script|HereWide entries) removed\)/), changed: of(/^kept (\S+) \(you (?:changed|edited) it/), used: of(/^kept (\S+): your code uses it/) };
+  };
+  const add = (found: ReturnType<typeof sort>, what: string, command: string): void => {
+    if (found.goes.length) lines.push(`  ${names(found.goes)}: ${what}. Take out with: ${command}${at}`);
+    if (found.changed.length) lines.push(`  ${names(found.changed)}: ${what}, and you edited ${found.changed.length === 1 ? 'it' : 'them'} since, so no command deletes ${found.changed.length === 1 ? 'it' : 'them'}. Delete by hand if you no longer need ${found.changed.length === 1 ? 'it' : 'them'}.`);
+    if (found.used.length) lines.push(`  ${names(found.used)}: ${what}, and your code uses ${found.used.length === 1 ? 'it' : 'them'}. Take that use out of your code first, then: ${command}${at}`);
+  };
+  add(sort(addSkill({ dir: root, remove: true, dryRun: true }).lines), 'instructions for your AI assistant', 'npx herewide add skill --remove');
+  add(sort(setup(root, { origin, products: [], remove: true, dryRun: true }).lines), 'written by herewide setup', 'npx herewide setup --remove');
+  if (!handled.has('actfor.commerce.json') && existsSync(join(root, 'actfor.commerce.json'))) lines.push(`  actfor.commerce.json and its files: selling to AI assistants. Take out with: npx herewide add commerce --remove${at}`);
+  const feature = ['lib/actfor', 'app/api/actfor', 'app/account/actfor'].filter((p) => existsSync(join(root, p)) && !handled.has(p));
+  if (/^\/\/ actfor:managed/.test(read(root, 'instrumentation.ts') ?? '')) feature.push('instrumentation.ts');
+  if (feature.length) lines.push(`  ${feature.join(', ')}: written by herewide add <feature>. No command takes these out: delete them by hand if you no longer use them.`);
+  return lines.length ? ['Still here, added by other HereWide commands:', ...lines] : [];
+}
 
 export async function removeSite(input: SiteRemoveInput): Promise<number> {
   const out = (...ls: string[]): void => { for (const l of ls) input.out(l); };
@@ -564,11 +735,20 @@ export async function removeSite(input: SiteRemoveInput): Promise<number> {
     // Installed by an earlier version (no record): take out the marked website line, as before.
     const r = legacyInstall(root, null, true, input.dryRun);
     out(`No record of a HereWide install here (${MANIFEST_FILE}).`);
-    for (const l of r.lines) out(l);
-    return r.code;
+    // Not "nothing to remove" where somebody wrote it in by hand.
+    const hand = writtenByHand(root);
+    for (const l of r.lines) if (!hand.length || !/nothing to remove/.test(l)) out(l);
+    out(...leftBehind(root, input.dir, input.origin, new Set(input.dryRun ? [detectTarget(root)?.path ?? ''] : [])), ...hand, ...(hand.length ? [] : settingsLines(root)));
+    return r.code || (hand.length ? 1 : 0);
   }
   const chosen = withDependents(input.products?.length ? input.products : (m.products as ProductId[])).filter((p) => m.products.includes(p));
-  if (!chosen.length) { out(`Nothing to remove: ${input.products!.join(', ')} ${input.products!.length === 1 ? 'is' : 'are'} not installed here (installed: ${m.products.join(', ') || 'none'}).`); return 0; }
+  // Stopped after the last file was put back, and before the record went: only that is left to do.
+  if (!m.products.length && !m.changes.length) {
+    out('Everything HereWide recorded here is taken out already.');
+    if (!input.dryRun) { deleteManifest(root); out(`  deleted ${MANIFEST_FILE}`, ...forgetPermissions(root).map((l) => `  ${l}`)); }
+    const hand = writtenByHand(root); out(...hand, ...(hand.length ? [] : settingsLines(root))); return hand.length ? 1 : 0;
+  }
+  if (!chosen.length) { out(`Nothing to remove: ${(input.products ?? []).join(', ')} ${input.products?.length === 1 ? 'is' : 'are'} not installed here (installed: ${m.products.join(', ') || 'none'}).`); return 0; }
   out(`HereWide remove: ${chosen.join(', ')}${input.dryRun ? ' (dry run)' : ''}`);
   let code = 0;
   let shop: string | null = null;
@@ -597,7 +777,7 @@ export async function removeSite(input: SiteRemoveInput): Promise<number> {
     if (abs !== null && existsSync(abs)) after.set(c.path, without(readFileSync(abs), c, stripOf(c)));
   }
   const used = stillUsed(root, after);
-  for (const c of [...mine].reverse()) results.push(undo(root, c, stripOf(c), input.dryRun, used));
+  for (const c of undoOrder(mine)) results.push(undo(root, c, stripOf(c), input.dryRun, used));
   const folders = removeEmptyFolders(root, m.folders.filter((f) => chosen.includes(f.product as ProductId)).map((f) => f.path), input.dryRun);
   const say: Record<Undo['outcome'], string> = {
     restored: input.dryRun ? 'would restore' : 'restored', deleted: input.dryRun ? 'would delete' : 'deleted',
@@ -608,22 +788,30 @@ export async function removeSite(input: SiteRemoveInput): Promise<number> {
     if (seen.has(`${r.path}:${r.outcome}`)) continue;
     seen.add(`${r.path}:${r.outcome}`);
     if (r.uses) { out(...usedLines(r.path, r.uses)); continue; }
-    const tail = r.outcome === 'restored' ? ' (exactly as it was before)' : r.outcome === 'markers-removed' ? ' (you changed it after the install: your own changes are kept)' : r.outcome === 'kept' ? ' (changed after HereWide wrote it: not deleted; delete it yourself if you do not need it)' : r.outcome === 'already' ? ' (already as it was)' : '';
+    const tail = r.outcome === 'restored' ? ' (exactly as it was before)' : r.outcome === 'markers-removed' ? ' (you changed it after the install: your own changes are kept)' : r.outcome === 'kept' ? ` (changed after HereWide wrote it: not deleted; delete it yourself if you do not need it)${existsSync(join(root, r.path)) ? yourChanges(readFileSync(join(root, r.path), 'utf8')) : ''}` : r.outcome === 'already' ? ' (already as it was)' : '';
     out(`  ${say[r.outcome]} ${r.path}${tail}`);
   }
   for (const f of folders) out(`  ${input.dryRun ? 'would remove' : 'removed'} the empty folder ${f}/`);
-  if (input.dryRun) { out('Dry run: nothing was changed.'); return code; }
+  // Files of this record are not another command's, whether they go now, stay because they are used, or belong to a product that stays.
+  const left = leftBehind(root, input.dir, input.origin, new Set([...m.changes.map((c) => c.path), ...m.folders.map((f) => f.path)]));
+  if (input.dryRun) { out(...left, 'Dry run: nothing was changed.'); return code; }
   const rest: InstallManifest = { ...m, products: m.products.filter((p) => !chosen.includes(p as ProductId)), changes: m.changes.filter((c) => !chosen.includes(c.product as ProductId)), folders: m.folders.filter((f) => !chosen.includes(f.product as ProductId)) };
-  if (!rest.products.length) { deleteManifest(root); out(`  deleted ${MANIFEST_FILE}`); }
+  const staying = recordedProducts(rest);
+  if (!rest.products.length) { deleteManifest(root); if (!staying.length) out(`  deleted ${MANIFEST_FILE}`); } // what the actions recorded stays in it
   else writeManifest(root, rest);
   const kept = results.filter((r) => r.outcome === 'kept' || r.outcome === 'markers-removed').map((r) => r.path);
   const inUse = [...used.keys()];
   const loads = [...new Set(results.filter((r) => r.loads).map((r) => r.path))];
+  // Skill files, setup files and products that stay still hold HereWide's text: the sentence claims only what this command put back.
+  // Written by hand, or a setting of yours: only where nothing recorded is left does it stand alone.
+  const hand = staying.length || input.byHandSaid ? [] : writtenByHand(root), settings = staying.length || input.byHandSaid || hand.length ? [] : settingsLines(root);
+  const who = staying.length || hand.length || settings.length || input.byHandSaid ? `HereWide changed for ${chosen.join(', ')}` : left.length ? '`herewide install` changed' : 'HereWide changed';
   out('', kept.length || inUse.length
-    ? `Removed. Every other file HereWide changed is back exactly as it was${kept.length ? `; ${kept.join(', ')} kept your own changes` : ''}.`
-    : 'Removed. Every file HereWide changed is back exactly as it was, and every file it added is gone.');
+    ? `Removed. Every other file ${who} is back exactly as it was${kept.length ? `; ${kept.join(', ')} kept your own changes` : ''}.`
+    : `Removed. Every file ${who} is back exactly as it was, and every file it added is gone.`);
   if (inUse.length) out(`${inUse.join(', ')} ${inUse.length === 1 ? 'is' : 'are'} yours now: take out the lines above first, then delete ${inUse.length === 1 ? 'it' : 'them'}.`);
   if (loads.length) { out(`IMPORTANT: ${loads.join(', ')} still load${loads.length === 1 ? 's' : ''} HereWide on your website. Take out the line with /herewide.js by hand.`); code = 1; }
+  if (left.length) out('', ...left);
   if (shop) {
     if (input.offline || input.keepShop) out(`The sandbox shop "${shop}" is still connected. Disconnect it later with \`herewide add commerce --disconnect --merchant ${shop}${originArg(input.origin)}\` (one owner approval).`);
     else {
@@ -631,7 +819,9 @@ export async function removeSite(input: SiteRemoveInput): Promise<number> {
       code = (await disconnectCommerce({ open: input.open, origin: input.origin, slug: shop, projectId: input.projectId, dir: root, out: input.out })) || code;
     }
   }
-  if (rest.products.length) out(`Still installed: ${rest.products.join(', ')}.`);
+  if (hand.length || settings.length) out('', ...hand, ...settings);
+  if (hand.length) code = 1;
+  if (staying.length) out(`Still installed: ${staying.join(', ')}.`);
   else out('In the dashboard you can revoke API keys this site used. Data already collected stays until you delete the project; removing the line stops new data.');
   return code;
 }

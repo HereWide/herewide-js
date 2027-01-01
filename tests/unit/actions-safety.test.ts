@@ -238,6 +238,27 @@ describe('signed requests (RFC 9421, Web Bot Auth)', () => {
   });
 });
 
+/* ------------------------------------------------------------------ what the owner reads of a request */
+
+describe('the summary for the owner', () => {
+  it('B6 a line your own code wrote is sent to be kept with the request; an older HereWide is asked again without that word, and then not asked with it', async () => {
+    const asked: Body[] = []; let older = false;
+    const a = createActions({ ...KEYS, onError: () => undefined, fetch: (async (u: string, i: RequestInit) => { const b = JSON.parse(String(i.body)) as Body; if (u.endsWith('/report')) return Response.json({}); asked.push(b); if (older && 'summary_kept' in b) return Response.json({ error: { message: 'The request body has a property this endpoint does not accept.', details: { allowed: ['project_key', 'action', 'risk', 'agent', 'terms_hash', 'request_hash', 'idempotency_key', 'attempt', 'protocol', 'summary'] } } }, { status: 422 }); return Response.json({ decision: 'allow', reason: 'r', decision_id: String(asked.length) }); }) as never });
+    a.define({ name: 'book', description: 'b', risk: 'write', access: 'public', input: {}, terms: () => ({ summary: 'Loch cabin, 2027-06-05' }), run: () => ({ reference: 'B-1' }) });
+    a.define({ name: 'plain', description: 'p', risk: 'write', access: 'public', input: {}, run: () => ({ reference: 'P-1' }) });
+    const call = (name: string, k: string) => a.call(name, {}, { via: 'mcp', agent: 'x', user: null, idempotencyKey: k.padEnd(16, '0') });
+    expect(await call('book', '1')).toMatchObject({ status: 'done' });
+    expect(asked.at(-1)).toMatchObject({ summary: 'Loch cabin, 2027-06-05', summary_kept: true });
+    expect(await call('plain', '2')).toMatchObject({ status: 'done' });
+    expect(asked.at(-1)).not.toHaveProperty('summary'); expect(asked.at(-1)).not.toHaveProperty('summary_kept');
+    older = true; const before = asked.length;
+    expect(await call('book', '3')).toMatchObject({ status: 'done' });
+    expect(asked.slice(before).map((b) => 'summary_kept' in b)).toEqual([true, false]); expect(asked.at(-1)).toMatchObject({ summary: 'Loch cabin, 2027-06-05' }); expect(asked.at(-1)!.attempt).toBe(asked.at(-2)!.attempt);
+    const then = asked.length;
+    expect(await call('book', '4')).toMatchObject({ status: 'done' }); expect(asked.slice(then).map((b) => 'summary_kept' in b)).toEqual([false]);
+  });
+});
+
 /* ------------------------------------------------------------------ when HereWide is away */
 
 describe('when the rules cannot be read', () => {
@@ -253,6 +274,27 @@ describe('when the rules cannot be read', () => {
     expect(state.reads).toBe(0);
     state.down = false;
     expect((await send('my_orders', {}, { cookie: 'ada' })).status).toBe(200); // at once, not after the pause that public reading takes
+  });
+
+  it('a 200 that is no decision is no answer either: what is public is still read, the rest waits (found by the attack of 25 December 2026)', async () => {
+    for (const nonsense of [() => new Response('<html>Sign in to this network</html>', { status: 200 }), () => Response.json({ ok: true }), () => Response.json({})]) {
+      let reads = 0;
+      const a = createActions<{ id: string }>({ ...KEYS, user: userOf, timeoutMs: 300, onError: () => undefined, fetch: (async () => nonsense()) as typeof fetch });
+      a.define({ name: 'hours', description: 'h', risk: 'read', access: 'public', input: {}, run: () => ({ result: '9 to 5' }) });
+      a.define({ name: 'my_orders', description: 'o', risk: 'read', access: 'signed-in', input: {}, run: () => { reads += 1; return { result: 'Ada, 4 orders' }; } });
+      a.define({ name: 'cancel_order', description: 'c', risk: 'write', access: 'signed-in', input: {}, run: () => { reads += 1; return {}; } });
+      const send = post(a.http('/api/actions'));
+      expect((await send('hours', {}, { cookie: 'ada' })).status).toBe(200);
+      for (const n of ['my_orders', 'cancel_order']) { const r = await send(n, {}, { cookie: 'ada' }); expect([r.status, r.body.status]).toEqual([503, 'unavailable']); }
+      expect(reads).toBe(0);
+    }
+    // An answer that carries a word of decision is HereWide speaking, also where something is missing from it or the word is not one this version
+    // knows: that is no silence, and what is public waits too (found by the eighteenth reader: a "refuse" without its number let a read through).
+    for (const said of [{ decision: 'refuse', reason: 'agent_blocked' }, { decision: 'ask' }, { decision: 'yes', decision_id: '1' }]) {
+      const a = createActions<{ id: string }>({ ...KEYS, user: userOf, timeoutMs: 300, onError: () => undefined, fetch: (async () => Response.json(said)) as typeof fetch });
+      let read = 0; a.define({ name: 'hours', description: 'h', risk: 'read', access: 'public', input: {}, run: () => { read += 1; return { result: '9 to 5' }; } });
+      expect((await post(a.http('/api/actions'))('hours', {}, { cookie: 'ada' })).status).toBe(503); expect(read).toBe(0);
+    }
   });
 
   it('a 500, nonsense, a redirect or an answer that is too slow is no answer', async () => {
@@ -296,7 +338,7 @@ describe('standalone: useful without HereWide', () => {
   };
   it('sends nothing anywhere, carries a request out once, and tells your log what happened without saying what was in it', async () => {
     const s = shop();
-    for (const again of [undefined, true]) expect((await s.send('buy_lamps', { lamps: 1, note: 'for Ada Lovelace' }, { 'idempotency-key': 'k1' })).body).toEqual({ status: 'done', reference: 'O-1', ...(again ? { already_done: true } : {}), total: { amount_minor: 4500, currency: 'GBP', text: '£45.00' } });
+    for (const again of [undefined, true]) expect((await s.send('buy_lamps', { lamps: 1, note: 'for Ada Lovelace' }, { 'idempotency-key': 'k1' })).body).toEqual({ status: 'done', reference: 'O-1', ...(again ? { already_done: true, done_at: expect.any(String), note: expect.stringContaining('Whether it still stands is not known here') } : {}), total: { amount_minor: 4500, currency: 'GBP', text: '£45.00' } });
     expect(s.made).toEqual([expect.stringMatching(/^[\w-]{43}$/)]);
     expect(s.events).toMatchObject([{ action: 'buy_lamps', via: 'rest', agent: 'ShopBot', identity: 'declared', status: 'done', again: false, reference: 'O-1', amountMinor: 4500, currency: 'GBP' }, { again: true }]);
     expect(JSON.stringify(s.events)).not.toMatch(/Ada|note/);
@@ -325,11 +367,25 @@ describe('standalone: useful without HereWide', () => {
 const fakeRedis = () => { // its two commands as Redis 7 documents them
   const m = new Map<string, { v: string; until: number }>(); const live = (k: string) => { const x = m.get(k); if (x && x.until <= Date.now()) { m.delete(k); return undefined; } return x; };
   return async (c: string[]): Promise<unknown> => {
+    if (c[0] === 'CONFIG') throw new Error('ERR unknown command'); // as a hosted Redis that does not let its settings be read
     if (c[0] === 'SET') { expect(c.slice(3, 6)).toEqual(['NX', 'GET', 'EX']); const was = live(c[1]!); if (!was) m.set(c[1]!, { v: c[2]!, until: Date.now() + Number(c[6]) * 1000 }); return was?.v ?? null; }
     const [, , , k, from, to, ex] = c as [string, string, string, string, string, string, string];
     if (live(k)?.v !== from) return 0; if (to === '') m.delete(k); else m.set(k, { v: to, until: Date.now() + Number(ex) * 1000 }); return 1;
   };
 };
+
+describe('a Redis that may push entries out', () => {
+  it('is named once, in one line, and never in the way of a request; one that keeps everything, or does not let itself be asked, is left alone', async () => {
+    for (const [policy, warned] of [['allkeys-lru', true], ['noeviction', false], [null, false]] as const) {
+      const said: string[] = [], seen: string[] = [], inner = fakeRedis();
+      const s = redisStore(async (c) => { seen.push(c[0]!); if (c[0] === 'CONFIG') { if (policy === null) throw new Error('NOPERM'); return ['maxmemory-policy', policy]; } return inner(c); }, { say: (l) => said.push(l) });
+      expect(await s.claim('k', 'one', 60)).toBeNull(); expect(await s.claim('k', 'two', 60)).toBe('one'); expect(await s.swap('k', 'one', 'three', 60)).toBe(true);
+      await new Promise((r) => setTimeout(r, 10));
+      expect(seen.filter((c) => c === 'CONFIG'), 'asked once').toHaveLength(1); expect(said).toHaveLength(warned ? 1 : 0);
+      if (warned) expect(said[0]).toMatch(/may push entries out when it is full \(maxmemory-policy is allkeys-lru\).*noeviction/);
+    }
+  });
+});
 
 describe.each(['memory', 'sqlite', 'redis (stand-in)'])('the store: %s', (kind) => {
   let close: () => void = () => undefined;
@@ -355,8 +411,8 @@ describe.each(['memory', 'sqlite', 'redis (stand-in)'])('the store: %s', (kind) 
     const server = () => { const a = createActions<{ id: string }>({ standalone: true, store: at() }); const buy = a.define({ name: 'buy', description: 'b', risk: 'purchase', access: 'public', input: { n: { type: 'integer' } }, terms: () => ({ amountMinor: 100, currency: 'GBP' }), run: async (_i, c) => { await new Promise((r) => setTimeout(r, 30)); made.push(c.idempotencyKey); return { reference: `O-${made.length}`, result: { paid: 100 } }; } }); return { a, buy }; };
     const [x, y] = [server(), server()];
     const all = await Promise.all(Array.from({ length: 20 }, (_, i) => (i % 2 ? x : y).a.call('buy', { n: 1 }, { via: 'mcp', agent: 'claude', user: null, idempotencyKey: 'r100000000000000' })));
-    expect(made).toHaveLength(1); expect(new Set(all.map((r) => JSON.stringify({ ...r, again: null }))).size).toBe(1); expect(all.filter((r) => r.status === 'done' && !r.again)).toHaveLength(1);
-    expect(await server().a.call('buy', { n: 1 }, { via: 'mcp', agent: 'claude', user: null, idempotencyKey: 'r100000000000000' })).toEqual({ status: 'done', reference: 'O-1', result: { paid: 100 }, again: true, total: { amountMinor: 100, currency: 'GBP', text: '£1.00' } });
+    expect(made).toHaveLength(1); expect(new Set(all.map((r) => JSON.stringify({ ...r, again: null, doneAt: undefined }))).size).toBe(1); expect(all.filter((r) => r.status === 'done' && !r.again)).toHaveLength(1);
+    expect(await server().a.call('buy', { n: 1 }, { via: 'mcp', agent: 'claude', user: null, idempotencyKey: 'r100000000000000' })).toEqual({ status: 'done', reference: 'O-1', result: { paid: 100 }, again: true, doneAt: expect.any(Number), total: { amountMinor: 100, currency: 'GBP', text: '£1.00' } });
     const forms = await Promise.all([x, y, x, y].map((s) => s.buy({ n: 2 }, { idempotencyKey: 'form-10000000000' }))); expect(made).toHaveLength(2); expect(forms.every((f) => f.status === 'done' && f.reference === 'O-2')).toBe(true);
     expect(await y.a.call('buy', { n: 3 }, { via: 'mcp', agent: 'claude', user: null, idempotencyKey: 'r100000000000000' })).toMatchObject({ status: 'refused', reason: 'idempotency_conflict' });
   });
@@ -370,7 +426,7 @@ describe('the same request stays the same (found by comparing with other ways of
     const send = post(a.http('/api/actions')); return { send: (b: object, h?: Record<string, string>) => send('book', b, h), n: () => booked };
   };
   it('when the price has moved since, with an id and without', async () => {
-    for (const id of [{ request_id: 'r1' }, {}]) { let price = 9500; const s = site({ price: () => price }); await s.send({ night: 'x', ...id }); price = 9900; expect((await s.send({ night: 'x', ...id })).body).toEqual({ status: 'done', reference: 'B-1', already_done: true, total: { amount_minor: 9500, currency: 'GBP', text: '£95.00' } }); expect(s.n()).toBe(1); }
+    for (const id of [{ request_id: 'r1' }, {}]) { let price = 9500; const s = site({ price: () => price }); await s.send({ night: 'x', ...id }); price = 9900; expect((await s.send({ night: 'x', ...id })).body).toEqual({ status: 'done', reference: 'B-1', already_done: true, done_at: expect.any(String), note: expect.stringContaining('Whether it still stands is not known here'), total: { amount_minor: 9500, currency: 'GBP', text: '£95.00' } }); expect(s.n()).toBe(1); }
   });
   it('when the last one is gone, because this person has it', async () => { const s = site({ stock: () => 1 }); await s.send({ night: 'x', request_id: 'r1' }); expect((await s.send({ night: 'x', request_id: 'r1' })).body).toMatchObject({ status: 'done', reference: 'B-1' }); });
   it('when the session has changed but the person has not; and it says so when it cannot tell who it is', async () => {
@@ -416,7 +472,8 @@ describe('a request that was cut off', () => {
     const blind = setup(); blind.state.mode = 'dies after'; expect(await blind.server()()).toMatchObject({ status: 'unknown' }); blind.state.mode = 'ok';
     expect(await blind.server()()).toMatchObject({ status: 'unknown' }); expect(blind.orders.size).toBe(1);
     const s = setup({ find: true }); s.state.mode = 'dies after'; expect(await s.server()()).toMatchObject({ status: 'unknown' }); s.state.mode = 'ok';
-    expect(await s.server()()).toEqual({ status: 'done', reference: 'O-1', result: null, again: true }); expect(s.orders.size).toBe(1);
+    // With what it came to, as agreed when it began (kept with the request's place since 25 December 2026): the answer to any other repeat says so too.
+    expect(await s.server()()).toEqual({ status: 'done', reference: 'O-1', result: null, again: true, total: { amountMinor: 100, currency: 'GBP', text: '£1.00' } }); expect(s.orders.size).toBe(1);
   });
   it('that never happened can be sent again, but only once it is sure', async () => {
     vi.useFakeTimers({ now: Date.parse('2026-12-20T12:00:00Z'), toFake: ['Date'] });

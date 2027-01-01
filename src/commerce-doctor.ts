@@ -1,6 +1,6 @@
 import { setting } from './origin';
 import { createHash, createHmac, randomBytes, randomUUID } from 'node:crypto';
-import { readFileSync } from 'node:fs';
+import { readFileSync } from './your-bytes';
 import { resolve } from 'node:path';
 import { MANIFEST } from './commerce';
 import { CONTRACT_BASE_PATH, SECRET_ENV } from './commerce-templates';

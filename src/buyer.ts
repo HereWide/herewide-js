@@ -1,4 +1,5 @@
-import { existsSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, rmSync } from 'node:fs';
+import { readFileSync, writeFileSync } from './your-bytes';
 import { basename, resolve } from 'node:path';
 import { ApiError, apiClient, gitIgnoresEnv, readEnvValue, removeEnvBlock, requestApproval, writeEnvSecret } from './commerce-onboard';
 

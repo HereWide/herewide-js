@@ -116,13 +116,15 @@ describe('a refused grant says where to get a proper one', () => {
 });
 
 describe('what a grant does not allow, it never does', () => {
-  it('expired (with a minute of clock skew), or not yet valid', async () => {
+  // Until 24 December 2026 a permission this server gave itself was let in for a minute after its end, as if its own clock could differ from itself. The
+  // judge of labs/baseline found it: "a token lasts fifteen minutes at most" was sixteen. The minute is for a sign-in server you trust (tested with it, below).
+  it('expired, or not yet valid: a permission this server gave ends when it says, to the second', async () => {
     const s = make();
     const g = await ada(s, { expiresIn: 120 });
     vi.useFakeTimers({ toFake: ['Date'] });
-    vi.setSystemTime(Date.now() + 170_000);
+    vi.setSystemTime(Date.now() + 110_000);
     expect((await s.rest('my_bookings', {}, as(g.token))).body).toMatchObject({ status: 'done' });
-    vi.setSystemTime(Date.now() + 20_000);
+    vi.setSystemTime(Date.now() + 15_000);
     const r = await s.rest('my_bookings', {}, as(g.token));
     expect(r).toMatchObject({ status: 401, body: { status: 'refused', reason: 'grant_expired' }, auth: 'Bearer error="invalid_token"' });
     vi.useRealTimers();
@@ -322,6 +324,33 @@ describe('an authorisation server the business already runs', () => {
   const jwk = { ...ec.publicKey.export({ format: 'jwk' }), kid: 'oauth-1', alg: 'ES256', use: 'sig' };
   const minted = (o: Body = {}, d: Body = {}, key: KeyObject = ec.privateKey) => jwt({ alg: 'ES256', typ: 'at+jwt', kid: 'oauth-1' }, claims({ iss: ISS, ...o }, d), key);
 
+  // The second reader of the review of 24 December (afternoon): a token of a sign-in server you trust that is renewed without saying when its permission ends
+  // began the customer's limits from nothing once the first token's record had run out. One call was allowed; three were made.
+  it('has a minute for its clock; and a permission whose renewed tokens do not say when it ends never starts its limits again', async () => {
+    const fetcher = (async (url: string) => (url === JWKS ? new Response(JSON.stringify({ keys: [jwk] }), { status: 200, headers: { 'cache-control': 'max-age=600' } }) : new Response('', { status: 404 }))) as typeof fetch;
+    const s = make({ grants: { signingKey: undefined, trust: [{ issuer: ISS, jwksUri: JWKS }], fetch: fetcher } });
+    const real = Date.now.bind(Date); let shift = 0; vi.spyOn(Date, 'now').mockImplementation(() => real() + shift);
+    try {
+      const at = () => Math.floor(Date.now() / 1000), one = { max_calls: 1, currency: 'GBP', max_total_minor: 100_000 };
+      // Half a minute after its end by this server's clock, the other server's clock may still be before it; a minute and a half after, it is not.
+      const late = minted({ jti: 'g-late', iat: at() - 600, exp: at() - 30 }, { actions: ['my_bookings'] });
+      expect((await s.rest('my_bookings', {}, as(late))).body).toMatchObject({ status: 'done' });
+      expect((await s.rest('my_bookings', {}, as(minted({ jti: 'g-later', iat: at() - 600, exp: at() - 90 }, { actions: ['my_bookings'] })))).body).toMatchObject({ reason: 'grant_expired' });
+      // One call was allowed. The first token is used once; its renewal ends later and says nothing of the permission's own end: refused, and why is said.
+      const first = minted({ jti: 'g-renewed', exp: at() + 600 }, { limits: one });
+      expect((await s.rest('book_cabin', { cabin: 'loch' }, { ...as(first), 'idempotency-key': id() })).body).toMatchObject({ status: 'done' });
+      shift = 300_000;
+      expect((await s.rest('book_cabin', { cabin: 'glen' }, { ...as(minted({ jti: 'g-renewed', exp: at() + 600 }, { limits: one })), 'idempotency-key': id() })).body).toMatchObject({ reason: 'grant_invalid' });
+      expect(s.errors.join('\n')).toMatch(/must carry grant_end/);
+      // Long after the first token's record has run out, the same permission is still not begun from nothing.
+      for (const minutes of [18, 40, 600]) { shift = minutes * 60_000; expect((await s.rest('book_cabin', { cabin: 'glen' }, { ...as(minted({ jti: 'g-renewed', exp: at() + 600 }, { limits: one })), 'idempotency-key': id() })).body, `${minutes} minutes`).toMatchObject({ reason: 'grant_invalid' }); }
+      expect(s.runs.filter((r) => r.input.cabin !== undefined)).toHaveLength(1);
+      // With grant_end, as the documentation asks, the renewal is the same permission: its one call is used up, and nothing begins again.
+      shift = 0;
+      const end = at() + 86_400, ok = (cabin: string) => s.rest('book_cabin', { cabin }, { ...as(minted({ jti: 'g-ends', exp: at() + 600, grant_end: end }, { limits: one })), 'idempotency-key': id() });
+      expect((await ok('loch')).body).toMatchObject({ status: 'done' }); shift = 900_000; expect((await ok('glen')).body).toMatchObject({ reason: 'grant_limit' });
+    } finally { vi.restoreAllMocks(); }
+  });
   it('mints the same claims; Actions checks them with its JWKS (fetched once, from the address configured), lists and revokes them', async () => {
     const asked: string[] = [];
     const fetcher = (async (url: string) => { asked.push(url); return url === JWKS ? new Response(JSON.stringify({ keys: [jwk] }), { status: 200, headers: { 'cache-control': 'max-age=600' } }) : new Response('', { status: 404 }); }) as typeof fetch;
@@ -357,6 +386,258 @@ describe('an authorisation server the business already runs', () => {
     expect((await cold.rest('my_bookings', {}, as(t)))).toMatchObject({ status: 503, body: { status: 'unavailable' } });
     expect(cold.runs).toHaveLength(0);
   });
+  // The fifth look of 24 December 2026 (two readers, each checked by a second): three ways in which a permission that was stopped, used up or lost
+  // could act again. None needed more than one slow or lost store entry, and the first needed nothing at all.
+  const fetcher = (async (url: string) => (url === JWKS ? new Response(JSON.stringify({ keys: [jwk] }), { status: 200, headers: { 'cache-control': 'max-age=600' } }) : new Response('', { status: 404 }))) as typeof fetch;
+  /** A store whose entries can be lost one kind at a time. */
+  const lossy = () => {
+    const m = memoryStore(), now = new Map<string, string>();
+    const store: Store = { claim: async (k, v, x) => { const r = await m.claim(k, v, x); now.set(k, r ?? v); return r; }, swap: async (k, f2, to, x) => { const ok = await m.swap(k, f2, to, x); if (ok) { if (to === null) now.delete(k); else now.set(k, to); } return ok; } };
+    return { m, store, lose: async (which: RegExp) => { let n = 0; for (const [k, v] of [...now]) if (which.test(k) && (await store.swap(k, v, null, 0))) n += 1; return n; } };
+  };
+  it('G1 a permission of a sign-in server you trust stays on the customer\'s list until the permission ends, not until its first short token does: "stop everything" stops it', async () => {
+    const s = make({ grants: { signingKey: undefined, trust: [{ issuer: ISS, jwksUri: JWKS }], fetch: fetcher } });
+    const real = Date.now.bind(Date); let shift = 0; vi.spyOn(Date, 'now').mockImplementation(() => real() + shift);
+    try {
+      const at = () => Math.floor(Date.now() / 1000), end = at() + 86_400;
+      const book = (cabin: string) => s.rest('book_cabin', { cabin }, { ...as(minted({ jti: 'g-listed', exp: at() + 900, grant_end: end })), 'idempotency-key': id() });
+      expect((await book('loch')).body).toMatchObject({ status: 'done' });
+      for (const minutes of [14, 28, 56]) { shift = minutes * 60_000; expect((await book('loch')).body, `${minutes} minutes: a renewed token`).toMatchObject({ status: 'done' }); expect(await s.a.grants.list({ user: USERS['user-ada-42']! }), `listed at ${minutes} minutes`).toHaveLength(1); }
+      expect(await s.a.grants.revokeAll({ user: USERS['user-ada-42']! }), 'stop everything').toBe(1);
+      expect((await book('glen')).body).toMatchObject({ reason: 'grant_revoked' }); expect(s.runs.filter((r) => r.input.cabin !== undefined)).toHaveLength(4);
+    } finally { vi.restoreAllMocks(); }
+  });
+  it('G2 a trusted server\'s permission whose record the store lost does not begin again with nothing used, with grant_end or without, used up or stopped', async () => {
+    for (const how of ['used up', 'stopped'] as const) {
+      const a = lossy(), s = make({ store: a.store, grants: { signingKey: undefined, trust: [{ issuer: ISS, jwksUri: JWKS }], fetch: fetcher } });
+      const at = () => Math.floor(Date.now() / 1000), jti = `g-lost-${how.replace(' ', '-')}`;
+      const book = (cabin: string) => s.rest('book_cabin', { cabin }, { ...as(minted({ jti, exp: at() + 900, grant_end: at() + 86_400 }, { limits: { max_calls: 1, currency: 'GBP', max_total_minor: 100_000 } })), 'idempotency-key': id() });
+      expect((await book('loch')).body).toMatchObject({ status: 'done' });
+      if (how === 'stopped') expect(await s.a.grants.revoke(jti)).toBe(true);
+      expect((await book('glen')).body, 'before the loss').toMatchObject({ reason: how === 'stopped' ? 'grant_revoked' : 'grant_limit' });
+      expect(await a.lose(/^grant\|/), 'the record of the permission').toBe(1);
+      for (let i = 0; i < 3; i += 1) expect((await book('glen')).body, `${how}, after the loss, call ${i + 1}`).toMatchObject({ reason: 'grant_invalid' });
+      expect(s.runs.filter((r) => r.input.cabin !== undefined)).toHaveLength(1); expect(s.errors.join('\n')).toMatch(/its record is gone from the store/);
+    }
+  });
+  it('G3 a permission issued here whose record was lost is never active again, not for the moment it takes to clear up: a slow or failing store call lets nobody in', async () => {
+    for (const how of ['the next store call fails', 'the next store call is slow and a second server is asked meanwhile'] as const) {
+      const a = lossy(); let trouble = false;
+      const store: Store = { claim: a.store.claim, swap: async (k, f2, to, x) => { if (trouble && k.startsWith('grant|')) { if (how.startsWith('the next store call fails')) throw new Error('blip'); await new Promise((r) => setTimeout(r, 150)); } return a.store.swap(k, f2, to, x); } };
+      const one = make({ store }), g = await one.a.grants.issue({ user: USERS['user-ada-42']!, agent: 'chatgpt.com', actions: ['book_cabin'], limits: { currency: 'GBP', maxAmountMinor: 20_000, maxCalls: 1 }, expiresIn: 3600 });
+      const book = (s: typeof one, cabin: string) => s.rest('book_cabin', { cabin }, { ...as(g.token), 'idempotency-key': id() });
+      expect((await book(one, 'loch')).body).toMatchObject({ status: 'done' }); expect(await one.a.grants.revoke(g.id)).toBe(true);
+      expect(await a.lose(/^grant\|/)).toBe(1); trouble = true;
+      const answers = await Promise.all([book(one, 'glen'), new Promise((r) => setTimeout(r, 40)).then(() => book(one, 'glen')), new Promise((r) => setTimeout(r, 80)).then(() => book(one, 'glen'))]); trouble = false;
+      for (const x of answers) expect(x.body, how).not.toMatchObject({ status: 'done' });
+      expect((await book(one, 'glen')).body, `${how}: and afterwards`).toMatchObject({ reason: 'grant_invalid' }); expect(one.runs.filter((r) => r.input.cabin !== undefined), how).toHaveLength(1);
+    }
+  });
+
+  // The eleventh look of 24 December 2026 (evening; two readers, each checked by a second). Everything that is remembered of a permission was kept for
+  // as long as a grant may last here (thirty days unless you say otherwise), while a sign-in server you trust could say that its permission ends much
+  // later, or go on renewing one id without saying when it ends. So with nothing lost from the store: a permission the customer had stopped acted
+  // again a month later, one that had used all it was allowed began again from nothing, and one of ninety days fell off the customer's list while
+  // it still worked.
+  const trusting = (most: { lifetimeSeconds?: number } = {}, store?: Store) => make({ ...(store ? { store } : {}), grants: { signingKey: undefined, trust: [{ issuer: ISS, jwksUri: JWKS }], fetch: fetcher, most } });
+  const DAY_MS = 86_400_000;
+  const clock = () => { const real = Date.now.bind(Date); const c = { shift: 0 }; vi.spyOn(Date, 'now').mockImplementation(() => real() + c.shift); return c; };
+  it('L1 a permission of a sign-in server you trust may last no longer than any grant may here: one that says it ends later is refused, and your log says what to do', async () => {
+    const s = trusting(), at = () => Math.floor(Date.now() / 1000);
+    const book = (m: typeof s, days: number) => m.rest('book_cabin', { cabin: 'loch' }, { ...as(minted({ jti: `g-long-${days}`, exp: at() + 900, grant_end: at() + days * 86_400 })), 'idempotency-key': id() });
+    expect((await book(s, 90)).body).toMatchObject({ status: 'refused', reason: 'grant_invalid' });
+    expect(s.errors.join('\n')).toMatch(/ends in 90 days \(grant_end\), which is longer than grants\.most\.lifetimeSeconds allows \(30 days\)/);
+    expect((await book(s, 30)).body, 'as long as a grant may last here').toMatchObject({ status: 'done' });
+    expect(s.runs).toHaveLength(1);
+    const long = trusting({ lifetimeSeconds: 90 * 86_400 });
+    expect((await book(long, 90)).body, 'the business allows ninety days').toMatchObject({ status: 'done' });
+    expect((await book(long, 91)).body, 'a day more than that').toMatchObject({ status: 'refused', reason: 'grant_invalid' });
+  });
+  it('L2 a stopped permission of a sign-in server you trust stays stopped for as long as its tokens keep coming: a month, three months and a year later, with grant_end and without', async () => {
+    for (const how of ['with grant_end', 'without grant_end'] as const) {
+      const s = trusting({ lifetimeSeconds: 90 * 86_400 }), c = clock();
+      try {
+        const at = () => Math.floor(Date.now() / 1000), first = at() + 90 * 86_400, jti = how === 'with grant_end' ? 'g-stopped-ends' : 'g-stopped-open';
+        // The sign-in server goes on renewing the same id: with the end it first said for as long as that lies ahead, and with a later one after it.
+        const book = (cabin: string) => s.rest('book_cabin', { cabin }, { ...as(minted({ jti, exp: at() + 3600, ...(how === 'with grant_end' ? { grant_end: Math.max(first, at() + 3600) } : {}) })), 'idempotency-key': id() });
+        expect((await book('loch')).body, how).toMatchObject({ status: 'done' });
+        c.shift = DAY_MS; expect(await s.a.grants.revoke(jti), 'the customer stops it on the second day').toBe(true);
+        for (const day of [1, 2, 29, 30, 32, 60, 89, 91, 95, 200, 400]) {
+          c.shift = day * DAY_MS + 7_200_000;
+          const b = (await book('glen')).body;
+          expect(b, `${how}, day ${day}`).toMatchObject({ status: 'refused' }); expect(['grant_revoked', 'grant_invalid'], `${how}, day ${day}: ${String(b.reason)}`).toContain(b.reason);
+        }
+        expect(s.runs.filter((r) => r.input.cabin !== undefined), how).toHaveLength(1);
+      } finally { vi.restoreAllMocks(); }
+    }
+  });
+  it('L3 a permission that has used all it was allowed does not begin again when the sign-in server renews the same id a month later without saying when it ends', async () => {
+    const s = trusting(), c = clock();
+    try {
+      const at = () => Math.floor(Date.now() / 1000), one = { max_calls: 1, currency: 'GBP', max_total_minor: 100_000 };
+      const book = (cabin: string) => s.rest('book_cabin', { cabin }, { ...as(minted({ jti: 'g-one-call', exp: at() + 3600 }, { limits: one })), 'idempotency-key': id() });
+      expect((await book('loch')).body).toMatchObject({ status: 'done' });
+      for (const hours of [2, 26, 32 * 24, 100 * 24, 500 * 24]) { c.shift = hours * 3_600_000; expect((await book('glen')).body, `${hours} hours later`).toMatchObject({ status: 'refused', reason: 'grant_invalid' }); }
+      expect(s.runs.filter((r) => r.input.cabin !== undefined)).toHaveLength(1);
+    } finally { vi.restoreAllMocks(); }
+  });
+  it('L4 a long permission of a sign-in server you trust stays on the customer\'s list for as long as it works, and "stop everything" stops it', async () => {
+    const s = trusting({ lifetimeSeconds: 90 * 86_400 }), c = clock();
+    try {
+      const at = () => Math.floor(Date.now() / 1000), end = at() + 90 * 86_400;
+      const book = (cabin: string) => s.rest('book_cabin', { cabin }, { ...as(minted({ jti: 'g-ninety', exp: at() + 3600, grant_end: end })), 'idempotency-key': id() });
+      for (const day of [0, 15, 32, 60, 88]) {
+        c.shift = day * DAY_MS;
+        expect((await book('loch')).body, `day ${day}`).toMatchObject({ status: 'done' });
+        expect(await s.a.grants.list({ user: USERS['user-ada-42']! }), `listed on day ${day}`).toHaveLength(1);
+      }
+      expect(await s.a.grants.revokeAll({ user: USERS['user-ada-42']! }), 'stop everything, on day 88').toBe(1);
+      expect((await book('glen')).body).toMatchObject({ status: 'refused', reason: 'grant_revoked' });
+      expect(s.runs.filter((r) => r.input.cabin !== undefined)).toHaveLength(5);
+    } finally { vi.restoreAllMocks(); }
+  });
+  it('L5 a customer who names a permission that is not theirs is answered false and has ended nothing: its owner uses it for the first time afterwards', async () => {
+    const s = trusting(), at = () => Math.floor(Date.now() / 1000);
+    expect(await s.a.grants.revoke('g-adas-own', { user: USERS['user-bo-7']! }), 'Bo names an id this business has not seen').toBe(false);
+    const book = (cabin: string) => s.rest('book_cabin', { cabin }, { ...as(minted({ jti: 'g-adas-own', exp: at() + 900, grant_end: at() + 86_400 })), 'idempotency-key': id() });
+    expect((await book('loch')).body, 'Ada, whose it is').toMatchObject({ status: 'done' });
+    expect(await s.a.grants.revoke('g-adas-own', { user: USERS['user-bo-7']! }), 'Bo again, now that it is listed as Ada\'s').toBe(false);
+    expect((await book('glen')).body).toMatchObject({ status: 'done' });
+    expect(await s.a.grants.revoke('g-adas-own', { user: USERS['user-ada-42']! }), 'Ada herself').toBe(true);
+    expect((await book('glen')).body).toMatchObject({ status: 'refused', reason: 'grant_revoked' });
+    expect(s.errors.join('\n')).not.toMatch(/its record is gone/);
+  });
+  it('L6 the note that a permission was seen is written at its next use when its first write failed: its record lost later, it does not begin again with nothing used', async () => {
+    const a = lossy(); let fail = 1;
+    const store: Store = { claim: async (k, v, x) => { if (k.startsWith('grant-seen|') && fail > 0) { fail -= 1; throw new Error('blip'); } return a.store.claim(k, v, x); }, swap: a.store.swap };
+    const s = trusting({}, store), at = () => Math.floor(Date.now() / 1000), two = { max_calls: 2, currency: 'GBP', max_total_minor: 100_000 };
+    const book = (cabin: string) => s.rest('book_cabin', { cabin }, { ...as(minted({ jti: 'g-note-late', exp: at() + 900, grant_end: at() + 86_400 }, { limits: two })), 'idempotency-key': id() });
+    expect((await book('loch')).body, 'the store failed at the note').toMatchObject({ status: 'unavailable' });
+    expect((await book('loch')).body).toMatchObject({ status: 'done' }); expect((await book('loch')).body).toMatchObject({ status: 'done' });
+    expect((await book('glen')).body, 'two were allowed').toMatchObject({ reason: 'grant_limit' });
+    expect(await a.lose(/^grant\|/), 'the record of the permission').toBe(1);
+    for (let i = 0; i < 3; i += 1) expect((await book('glen')).body, `after the loss, call ${i + 1}`).toMatchObject({ status: 'refused', reason: 'grant_invalid' });
+    expect(s.runs.filter((r) => r.input.cabin !== undefined)).toHaveLength(2);
+  });
+  // My own first correction of L6 (the note written at every use) made two first uses at one moment refuse each other: the one that made the record
+  // met the note the other had just written, and took its own record for a lost one. The reader's race program showed it within minutes
+  // (304 of 600 refused). The note now holds the value of the record it was written for.
+  it('L7 two first uses of one permission at the same moment are both let in, on a slow store, and a record lost afterwards is still refused', async () => {
+    for (let round = 0; round < 16; round += 1) {
+      const a = lossy();
+      const wait = (k: string) => (k.startsWith('grant') ? new Promise((r) => setTimeout(r, Math.random() * 4)) : Promise.resolve());
+      const slow: Store = { claim: async (k, v, x) => { await wait(k); return a.store.claim(k, v, x); }, swap: async (k, f2, to, x) => { await wait(k); return a.store.swap(k, f2, to, x); } };
+      const s = trusting({}, slow), at = () => Math.floor(Date.now() / 1000), jti = `g-two-first-${round}`;
+      const book = (cabin: string) => s.rest('book_cabin', { cabin }, { ...as(minted({ jti, exp: at() + 900, grant_end: at() + 86_400 })), 'idempotency-key': id() });
+      const both = await Promise.all([book('loch'), book('glen')]);
+      for (const b of both) expect(b.body, `round ${round}`).toMatchObject({ status: 'done' });
+      if (round % 8 === 0) { expect(await a.lose(/^grant\|/)).toBe(1); expect((await book('loch')).body, 'its record lost afterwards').toMatchObject({ status: 'refused', reason: 'grant_invalid' }); }
+    }
+  }, 30_000);
+
+  // The reader of the corrections above (the twelfth look, the same evening): the note was read only by the call that made a record. A call that
+  // made one over a record that was lost, or had run out, and then could not read the note or could not mark what it had made, left a fresh
+  // record behind, and the next call found that record and asked nothing: a permission the customer had stopped booked again. One store answer
+  // that failed was enough, or two requests at one moment with one slow answer.
+  const HISTORIES = ['its record was lost', 'a month passed and nothing was lost'] as const;
+  it('L8 a stopped permission whose record is gone does not act again when one store answer fails at the next request', async () => {
+    for (const history of HISTORIES) for (const fault of ['the note cannot be read', 'the record cannot be marked lost', 'the answer to making the record is lost'] as const) {
+      const a = lossy(); let armed = false, hit = 0;
+      const store: Store = {
+        claim: async (k, v, x) => {
+          if (armed && fault === 'the note cannot be read' && k.startsWith('grant-seen|') && (hit += 1) === 1) throw new Error('blip');
+          const r = await a.store.claim(k, v, x);
+          if (armed && fault === 'the answer to making the record is lost' && k.startsWith('grant|') && r === null && (hit += 1) === 1) throw new Error('blip');
+          return r;
+        },
+        swap: async (k, f2, to, x) => { if (armed && fault === 'the record cannot be marked lost' && k.startsWith('grant|') && to !== null && to.includes('"lost"') && (hit += 1) === 1) throw new Error('blip'); return a.store.swap(k, f2, to, x); },
+      };
+      const s = trusting({}, store), c = clock();
+      try {
+        const at = () => Math.floor(Date.now() / 1000), jti = `g-again-${history.length}-${fault.length}`, what = `${history}; ${fault}`;
+        const book = (cabin: string) => s.rest('book_cabin', { cabin }, { ...as(minted({ jti, exp: at() + 900, grant_end: at() + 20 * 86_400 })), 'idempotency-key': id() });
+        expect((await book('loch')).body, what).toMatchObject({ status: 'done' });
+        expect(await s.a.grants.revoke(jti), what).toBe(true);
+        if (history === 'its record was lost') expect(await a.lose(/^grant\|/), what).toBe(1); else c.shift = 32 * DAY_MS;
+        armed = true;
+        for (let i = 0; i < 4; i += 1) { const b = (await book('glen')).body; expect(b.status, `${what}, call ${i + 1}: ${JSON.stringify(b).slice(0, 160)}`).not.toBe('done'); }
+        expect(hit, `${what}: the fault was met`).toBeGreaterThan(0);
+        expect(s.runs.filter((r) => r.input.cabin !== undefined), what).toHaveLength(1);
+      } finally { vi.restoreAllMocks(); }
+    }
+  });
+  // The reader of the last corrections (the thirteenth look): the list of permissions was kept for the limit of the day and a day, and a token of
+  // this server's own was held to today's limit each time it came. An owner who lowered the limit ended permissions given by issue() (silently),
+  // and lost the list while permissions from a sign-in went on working: a customer saw nothing on their page and could stop nothing.
+  it('L10 a permission given here keeps working, stays on the customer\'s list and can be stopped by them after the owner lowered the longest a grant may last', async () => {
+    const store = memoryStore(), signingKey = grantKey().privateKey, c = clock();
+    try {
+      const first = make({ store, grants: { signingKey } }), ada = USERS['user-ada-42']!, bo = USERS['user-bo-7']!;
+      const g = await first.a.grants.issue({ user: ada, agent: 'chatgpt.com', actions: ['book_cabin'], limits: { currency: 'GBP', maxAmountMinor: 20_000 }, expiresIn: 20 * 86_400 });
+      const book = (s: typeof first, cabin: string) => s.rest('book_cabin', { cabin }, { ...as(g.token), 'idempotency-key': id() });
+      expect((await book(first, 'loch')).body).toMatchObject({ status: 'done' });
+      const lower = make({ store, grants: { signingKey, most: { lifetimeSeconds: 86_400 } } });
+      expect((await book(lower, 'loch')).body, 'after a restart with a limit of one day').toMatchObject({ status: 'done' });
+      // Somebody else is given a permission, which writes the list anew; then days pass.
+      await lower.a.grants.issue({ user: bo, agent: 'chatgpt.com', actions: ['book_cabin'], limits: { currency: 'GBP', maxAmountMinor: 20_000 }, expiresIn: 3600 });
+      for (const day of [1, 3, 10, 19]) {
+        c.shift = day * DAY_MS;
+        expect((await book(lower, 'loch')).body, `day ${day}`).toMatchObject({ status: 'done' });
+        expect((await lower.a.grants.list({ user: ada })).filter((x) => !x.revoked), `listed on day ${day}`).toHaveLength(1);
+      }
+      expect(await lower.a.grants.revoke(g.id, { user: ada }), 'the customer stops it on day 19').toBe(true);
+      expect((await book(lower, 'glen')).body).toMatchObject({ status: 'refused', reason: 'grant_revoked' });
+      expect(lower.errors.join('\n')).not.toMatch(/grant_end|lifetimeSeconds/);
+    } finally { vi.restoreAllMocks(); }
+  });
+  // A stop of a permission that had not been used here yet: its note could not be written, which was only logged. When the stop's own record
+  // had run out a month later, nothing was left to say that it had been stopped.
+  it('L11 a stop is noted or it fails: a permission stopped before its first use does not begin a month later because one store answer failed', async () => {
+    for (const fails of [1, 3] as const) {
+      const a = lossy(); let left = fails;
+      const store: Store = { claim: async (k, v, x) => { if (k.startsWith('grant-seen|') && left > 0) { left -= 1; throw new Error('blip'); } return a.store.claim(k, v, x); }, swap: a.store.swap };
+      const s = trusting({}, store), c = clock();
+      try {
+        const at = () => Math.floor(Date.now() / 1000), jti = `g-early-${fails}`;
+        const book = () => s.rest('book_cabin', { cabin: 'loch' }, { ...as(minted({ jti, exp: at() + 900, grant_end: at() + 20 * 86_400 })), 'idempotency-key': id() });
+        if (fails === 3) { await expect(s.a.grants.revoke(jti), 'the store fails three times: the stop says that it failed').rejects.toThrow('blip'); expect(await s.a.grants.revoke(jti), 'and works when it is tried again').toBe(true); }
+        else expect(await s.a.grants.revoke(jti), 'the store fails once: tried again').toBe(true);
+        for (const day of [0, 1, 29, 31, 33, 60]) { c.shift = day * DAY_MS; expect((await book()).body, `${fails} failures, day ${day}`).toMatchObject({ status: 'refused' }); }
+        expect(s.runs.filter((r) => r.input.cabin !== undefined)).toHaveLength(0);
+      } finally { vi.restoreAllMocks(); }
+    }
+  });
+  // The sixteenth look (25 December 2026): "stop everything" wrote "stopped" over "lost", and the customer's page then said "Not used yet. Stopped."
+  // of a permission that had been used.
+  it('L12 "stop everything" keeps what is lost shown as lost, also a second time, and still writes the note that keeps it stopped', async () => {
+    const a = lossy(), s = trusting({}, a.store), jti = 'g-lost-then-stopped', at = () => Math.floor(Date.now() / 1000);
+    const book = () => s.rest('book_cabin', { cabin: 'loch' }, { ...as(minted({ jti, exp: at() + 900, grant_end: at() + 86_400 })), 'idempotency-key': id() });
+    expect((await book()).body).toMatchObject({ status: 'done' });
+    expect(await a.lose(/^grant\|/)).toBe(1); expect(await a.lose(/^grant-seen\|/)).toBe(1);
+    expect((await s.a.grants.list())[0]).toMatchObject({ lost: true, revoked: true });
+    for (const n of [1, 2]) { expect(await s.a.grants.revokeAll({ user: USERS['user-ada-42']! })).toBe(0); expect((await s.a.grants.list())[0], `time ${n}`).toMatchObject({ lost: true, revoked: true }); }
+    expect(await a.lose(/^grant-seen\|/), 'the note was written').toBe(1);
+    expect((await book()).body).toMatchObject({ status: 'refused' }); expect(s.runs).toHaveLength(1);
+  });
+  it('L9 nor when two requests come at one moment and the store is slow to answer the first; and one that used all it was allowed does not begin again that way', async () => {
+    for (const history of HISTORIES) for (const state of ['stopped', 'used up'] as const) {
+      const a = lossy(); let slow = false;
+      const store: Store = { claim: async (k, v, x) => { if (slow && k.startsWith('grant-seen|')) { slow = false; await new Promise((r) => setTimeout(r, 150)); } return a.store.claim(k, v, x); }, swap: a.store.swap };
+      const s = trusting({}, store), c = clock();
+      try {
+        const at = () => Math.floor(Date.now() / 1000), jti = `g-two-${history.length}-${state.length}`, what = `${history}; ${state}`;
+        const book = (cabin: string) => s.rest('book_cabin', { cabin }, { ...as(minted({ jti, exp: at() + 900, grant_end: at() + 20 * 86_400 }, { limits: { max_calls: 1, currency: 'GBP', max_total_minor: 100_000 } })), 'idempotency-key': id() });
+        expect((await book('loch')).body, what).toMatchObject({ status: 'done' });
+        if (state === 'stopped') expect(await s.a.grants.revoke(jti), what).toBe(true);
+        if (history === 'its record was lost') expect(await a.lose(/^grant\|/), what).toBe(1); else c.shift = 32 * DAY_MS;
+        slow = true;
+        const both = await Promise.all([book('glen'), new Promise((r) => setTimeout(r, 30)).then(() => book('glen'))]);
+        for (const b of both) expect(b.body.status, `${what}: ${JSON.stringify(b.body).slice(0, 160)}`).not.toBe('done');
+        expect((await book('glen')).body, `${what}: afterwards`).toMatchObject({ status: 'refused' });
+        expect(s.runs.filter((r) => r.input.cabin !== undefined), what).toHaveLength(1);
+      } finally { vi.restoreAllMocks(); }
+    }
+  });
 });
 
 describe('the record', () => {
@@ -375,6 +656,28 @@ describe('the record', () => {
     const [summary] = await s.a.grants.list();
     expect(summary!.user).toBe(done!.grant!.user);
     expect(JSON.stringify(summary)).not.toContain('user-ada-42');
+  });
+});
+
+describe('what HereWide is told about permissions', () => {
+  const told = (o: { answer?: () => Response } = {}) => {
+    const seen: Array<{ path: string; body: Body }> = [];
+    const s = make({ actions: { standalone: false, projectKey: `pk_${'a'.repeat(24)}`, apiKey: 'k', baseUrl: 'https://h.example', fetch: (async (u: string, i: RequestInit) => { seen.push({ path: new URL(u).pathname, body: JSON.parse(String(i.body)) as Body }); return (o.answer ?? (() => Response.json({ counted: true })))(); }) as typeof fetch } });
+    return { ...s, seen };
+  };
+  it('that one was given or withdrawn, with the assistant\'s name: once each, and never whose', async () => {
+    const s = told(); const g = await ada(s);
+    await s.a.grants.revoke(g.id); await s.a.grants.revoke(g.id); await s.a.grants.revoke('never-issued-here');
+    await expect.poll(() => s.seen.length).toBe(2); await new Promise((r) => setTimeout(r, 30));
+    expect(s.seen).toEqual(['allowed', 'withdrawn'].map((kind) => ({ path: '/v1/agent-actions/access', body: { project_key: `pk_${'a'.repeat(24)}`, kind, name: 'chatgpt.com' } })));
+    expect(s.errors).toEqual([]);
+  });
+
+  it('and nothing depends on it: away, or older than this, a permission is given and withdrawn all the same', async () => {
+    const away = told({ answer: () => { throw new Error('down'); } }), older = told({ answer: () => new Response('{}', { status: 404 }) });
+    for (const s of [away, older]) { const g = await ada(s); expect(await s.a.grants.revoke(g.id)).toBe(true); await expect.poll(() => s.seen.length).toBe(2); }
+    await expect.poll(() => away.errors.length).toBe(2); expect(older.errors).toEqual([]);
+    const alone = make({ actions: { fetch: (() => { throw new Error('nothing leaves the server'); }) as unknown as typeof fetch } }); await alone.a.grants.revoke((await ada(alone)).id); expect(alone.errors).toEqual([]);
   });
 });
 
@@ -444,6 +747,52 @@ describe('the customer, the business and the stored grant', () => {
   });
 });
 
+describe('the same thing asked again under a new id (an answer that was lost, a new conversation)', () => {
+  const book = (s: Made, token: string, more: Body = {}) => s.mcp('tools/call', { name: 'book_cabin', arguments: { cabin: 'loch', request_id: id(), ...more } }, as(token)).then((r) => (r.result as { structuredContent: Body }).structuredContent);
+  it('over MCP it is not carried out twice and counts once against the limits; "another" is a second order', async () => {
+    const s = make(); const g = await ada(s, { limits: { currency: 'GBP', maxAmountMinor: 20_000, maxTotalMinor: 12_000 } });
+    expect(await book(s, g.token)).toMatchObject({ status: 'done', reference: 'B-1' });
+    const lost = await book(s, g.token); expect(lost).toMatchObject({ status: 'refused', reason: 'asked_before', earlier: { reference: 'B-1' } }); expect(String(lost.message)).toContain('"another": true'); expect(s.runs).toHaveLength(1);
+    expect((await s.a.grants.list())[0]!.used).toEqual({ calls: 1, amountMinor: 5000 });
+    expect(await book(s, g.token, { another: true })).toMatchObject({ status: 'done', reference: 'B-2' }); expect(s.runs).toHaveLength(2); expect(s.runs[1]!.input, 'the word is never part of what your code is given').toEqual({ cabin: 'loch' });
+    expect(await book(s, g.token, { another: true }), '5,000 three times is more than 12,000').toMatchObject({ reason: 'grant_limit' });
+    expect((await s.a.grants.list())[0]!.used).toEqual({ calls: 2, amountMinor: 10_000 });
+    const tools = ((await s.mcp('tools/list', {}, as(g.token))).result as { tools: Array<{ name: string; inputSchema: { properties: Body } }> }).tools;
+    expect(tools.find((t) => t.name === 'book_cabin')!.inputSchema.properties).toHaveProperty('another'); expect(tools.find((t) => t.name === 'my_bookings')!.inputSchema.properties).not.toHaveProperty('another');
+  });
+  it('a program over REST keeps its ids: there the id alone says what is the same', async () => {
+    const s = make(); const g = await ada(s);
+    for (const n of [1, 2]) expect((await s.rest('book_cabin', { cabin: 'loch' }, { ...as(g.token), 'idempotency-key': id() })).body).toMatchObject({ status: 'done', reference: `B-${n}` });
+  });
+  // Changed on 24 December 2026 after the sixth look of the independent review (P1): a second permission of the same person for the same assistant used to
+  // book the same thing again without a word. A lost renewal is enough to get one. It is told nothing of the first, as before, and now nothing is done
+  // either until the person says so. Another assistant of the same person is another matter: it knows only its own requests, and is told nothing.
+  it('is each permission\'s own: another permission of the same person for the same assistant is told nothing of it, and books nothing unasked', async () => {
+    const s = make(); const one = await ada(s), two = await ada(s), claude = await ada(s, { agent: 'claude.ai' });
+    expect(await book(s, one.token)).toMatchObject({ status: 'done', reference: 'B-1' });
+    const other = await book(s, two.token); expect(other).toMatchObject({ status: 'refused', reason: 'asked_under_earlier_permission' }); expect(JSON.stringify(other)).not.toContain('B-1'); expect(s.runs).toHaveLength(1);
+    expect(await book(s, two.token, { another: true })).toMatchObject({ status: 'done', reference: 'B-2' });
+    const third = await s.mcp('tools/call', { name: 'book_cabin', arguments: { cabin: 'loch', request_id: id() } }, as(claude.token, 'claude.ai')).then((r) => (r.result as { structuredContent: Body }).structuredContent);
+    expect(third).toMatchObject({ status: 'done', reference: 'B-3' }); expect(JSON.stringify(third)).not.toMatch(/B-[12]"/);
+  });
+  // A file on a real disk: every write waits for the disk, so on a slow one this takes seconds. It is not a test of speed.
+  it('holds after a restart and on a second server, as long as they share a store', { timeout: 60_000 }, async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'hw-echo-')); const dbs: DatabaseSync[] = []; const open = () => { const d = new DatabaseSync(join(dir, 'echo.db')); dbs.push(d); return sqliteStore(d); };
+    try {
+      const first = make({ store: open() }), pem = first.key.export({ type: 'pkcs8', format: 'pem' }).toString(), g = await ada(first);
+      expect(await book(first, g.token)).toMatchObject({ status: 'done', reference: 'B-1' });
+      // The process ends; two others start on the same file.
+      const second = make({ store: open(), grants: { signingKey: pem } }), third = make({ store: open(), grants: { signingKey: pem } });
+      for (const r of await Promise.all([book(second, g.token), book(third, g.token)])) expect(r).toMatchObject({ status: 'refused', reason: 'asked_before', earlier: { reference: 'B-1' } });
+      expect(second.runs.length + third.runs.length).toBe(0);
+      // The same new request reaches both servers at the same moment, under two ids: one of them carries it out.
+      const glen = (s: Made) => s.mcp('tools/call', { name: 'book_cabin', arguments: { cabin: 'glen', request_id: id() } }, as(g.token)).then((r) => (r.result as { structuredContent: Body }).structuredContent);
+      const two = await Promise.all([glen(second), glen(third)]);
+      expect(second.runs.length + third.runs.length).toBe(1); expect(two.filter((r) => r.status === 'done')).toHaveLength(1); expect(two.filter((r) => r.reason === 'asked_before')).toHaveLength(1);
+    } finally { for (const d of dbs) d.close(); rmSync(dir, { recursive: true, force: true }); }
+  });
+});
+
 describe('after a restart (a store on disk)', () => {
   it('revocations, counts, the off switch and request ids are all still there', async () => {
     const dir = mkdtempSync(join(tmpdir(), 'hw-grants-'));
@@ -484,5 +833,20 @@ describe('discovery (RFC 9728)', () => {
     expect(() => protectedResourceMetadata({ resource: 'http://cabins.example/api', authorizationServers: ['https://a.example'] })).toThrow(/https/);
     expect(() => protectedResourceMetadata({ resource: AUD, authorizationServers: [] })).toThrow(/at least one/);
     expect(() => protectedResourceMetadata({ resource: `${AUD}?x=1`, authorizationServers: ['https://a.example'] })).toThrow(/query/);
+  });
+});
+
+describe('a limit that is reached is named', () => {
+  const buy = (s: Made, token: string, cabin = 'loch') => s.rest('book_cabin', { cabin }, { ...as(token), 'idempotency-key': id() });
+  it('used as often as allowed is no matter of price', async () => {
+    const s = make(), g = await ada(s, { actions: ['my_bookings'], limits: { maxCalls: 1 } });
+    expect((await s.rest('my_bookings', {}, as(g.token))).body).toMatchObject({ status: 'done' }); const no = (await s.rest('my_bookings', {}, as(g.token))).body;
+    expect(no).toMatchObject({ status: 'refused', reason: 'grant_limit' }); expect(no.message).toMatch(/used as many times as the person allowed \(once\)\. Nothing new was done by this call\. Do not try again: tell the person\.$/); expect(no.message).not.toMatch(/cost/);
+  });
+  it('too much for one order, in all, or in another currency, with the limit as people write it', async () => {
+    const s = make(), said = async (limits: Body, first = false) => { const g = await ada(s, { limits: limits as never }); if (first) expect((await buy(s, g.token)).body).toMatchObject({ status: 'done' }); const b = (await buy(s, g.token, first ? 'loch' : 'glen')).body; expect(b).toMatchObject({ status: 'refused', reason: 'grant_limit' }); expect(b.message).toMatch(/Nothing new was done by this call\. Do not try again: tell the person\.$/); return String(b.message); };
+    expect(await said({ currency: 'GBP', maxAmountMinor: 10_000 })).toMatch(/costs more than the person allowed for one order \(£100\.00\)/);
+    expect(await said({ currency: 'GBP', maxTotalMinor: 8000 }, true)).toMatch(/costs more than is left of what the person allowed in total \(£80\.00\)/);
+    expect(await said({ currency: 'EUR', maxTotalMinor: 100_000 })).toMatch(/allowed it to spend in EUR only/);
   });
 });

@@ -15,6 +15,19 @@ function route(o: { hosts?: string[] } = {}) {
 }
 
 describe('another name pointed at this server', () => {
+  it('a request turned away for its name leaves one line in the log that names it, once for each name', async () => {
+    // A 421 with nothing anywhere left a developer whose proxy passed another name on with no way to find out why (25 December 2026).
+    const lines: string[] = [];
+    const a = createActions({ standalone: true, onError: (e: unknown) => { lines.push(e instanceof Error ? e.message : String(e)); } });
+    a.define({ name: 'send_enquiry', description: 'Ask a question', risk: 'write', access: 'public', input: { message: { type: 'string' } }, run: async () => ({ reference: 'Q-1' }) });
+    const { handler } = a.http('/api/actions', { hosts: ['shop.example'] });
+    const ask = (host: string) => handler(new Request(`http://${host}/api/actions`, { headers: { host } })).then((r) => r.status);
+    expect([await ask('proxy.example:8080'), await ask('proxy.example:8080'), await ask('shop.example')]).toEqual([421, 421, 200]);
+    expect(lines).toHaveLength(1);
+    expect(lines[0]).toMatch(/A request came for "proxy\.example:8080", which is not one of this website's names \(shop\.example\): it was answered 421\..*SITE_HOSTS/);
+    expect(await ask(`${'x'.repeat(500)}.example`)).toBe(421);
+    expect(lines).toHaveLength(2); expect(lines[1]!.length).toBeLessThan(400);
+  });
   it('with hosts: any other name is refused, and a name without a port is that name on any port', async () => {
     const call = route({ hosts: ['shop.example', 'localhost'] });
     expect(await call('shop.example')).toBe(200);

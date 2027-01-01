@@ -44,7 +44,7 @@ jobs:
           if (ma < 11 || (ma === 11 && (mi < 5 || (mi === 5 && pa < 1)))) throw new Error('npm 11.5.1 or later is needed for trusted publishing');
           const v = require('./package.json').version;
           if (process.env.TAG !== 'v' + v) throw new Error('Tag ' + process.env.TAG + ' is not v' + v + ' (package.json)');
-          if (!/^[0-9]+[.][0-9]+[.][0-9]+$/.test(v)) throw new Error('Only plain versions are published from here');
+          if (!/^[0-9]+[.][0-9]+[.][0-9]+(-preview[.][0-9]+)?$/.test(v)) throw new Error('Only plain versions (1.2.3) and developer previews (1.2.3-preview.4) are published from here');
           console.log('Publishing ' + v);
           "
       - run: npm ci --ignore-scripts

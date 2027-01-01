@@ -1,0 +1,19 @@
+{
+  "$schema": "https://context7.com/schema/context7.json",
+  "projectTitle": "herewide",
+  "description": "Let AI assistants and agents use an existing website or API under its owner's rules; website measurement.",
+  "folders": [
+    "docs",
+    "examples"
+  ],
+  "rules": [
+    "Preview with --dry-run before any command that writes files, and run it without only on the owner's yes.",
+    "Never give anything the site protects an access, or set exposeProtected, without the owner saying so for that operation.",
+    "Never sign in, approve or press Allow for the owner or a customer.",
+    "Never ask for, print or commit a password, API key, token or signing key.",
+    "Customers' own assistants (install --products assistants) need 0.3.0-preview.1 or later; 0.2.0 does not have it.",
+    "The herewide actions commands need 0.2.2 or later; 0.2.0 has only the herewide/actions library.",
+    "The developer preview (herewide@next) is not yet for a website that takes real orders.",
+    "Say something works only after actions try, or doctor, has shown it."
+  ]
+}
