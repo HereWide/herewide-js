@@ -6,7 +6,7 @@
  * header names a URL, and a business that fetched any URL it is given could be made to reach its own private network. https only; plain http only
  * for a loopback host you listed yourself (a local test platform). No redirects, 5 seconds, 256 KiB, kept for 5 minutes.
  */
-import { createPrivateKey, createPublicKey, randomBytes, type KeyObject } from 'node:crypto';
+import { createPrivateKey, createPublicKey, randomBytes, sign, verify, type KeyObject } from 'node:crypto';
 import { contentDigest, signMessage, WEBHOOK_COMPONENTS } from '../vendor/core/ucp/message-signatures';
 import { quiet } from './quiet';
 
@@ -135,6 +135,12 @@ export function signingKeyFrom(k: UcpSigningKey): { key: KeyObject; kid: string;
   try { key = createPrivateKey({ key: { kty: 'EC', crv: 'P-256', x: k.x, y: k.y, d: k.d }, format: 'jwk' }); } catch { throw new Error('ucp: orders.signingKey is not a valid EC P-256 private key.'); }
   const pub = createPublicKey(key).export({ format: 'jwk' }) as { x: string; y: string };
   if (pub.x !== k.x || pub.y !== k.y) throw new Error('ucp: orders.signingKey: x and y do not belong to d.');
+  // Node.js 22 keeps the x and y it is given and does not compare them with d: for a d that is not theirs the line above does not fail there (found
+  // by the tests on Node.js 22, 1 January 2027). What d signs must be accepted by x and y alone: otherwise whoever checks a webhook with the
+  // published key refuses every one.
+  let fits = false;
+  try { const probe = Buffer.from('herewide: signing key check'); fits = verify('sha256', probe, createPublicKey({ key: { kty: 'EC', crv: 'P-256', x: k.x, y: k.y }, format: 'jwk' }), sign('sha256', probe, key)); } catch { /* x and y are not a point of the curve */ }
+  if (!fits) throw new Error('ucp: orders.signingKey: x and y do not belong to d.');
   return { key, kid: k.kid, publicJwk: { kty: 'EC', crv: 'P-256', x: pub.x, y: pub.y, kid: k.kid, alg: 'ES256', use: 'sig' } };
 }
 

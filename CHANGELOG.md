@@ -1,6 +1,6 @@
 # Changelog
 
-## 0.3.0-preview.1 (developer preview; not published)
+## 0.3.0-preview.1 (developer preview)
 
 What is new here works and is tested by us, with one assistant of another company (OpenAI's Codex) and with simulated ones. Claude's and ChatGPT's own apps have not been tried with it yet, and words and settings may still change before 0.3.0. For a website that takes real orders, use the normal version.
 
